@@ -17,6 +17,8 @@ async def get_billing_summary(approaching_days: int = 5):
     approaching_dt = datetime.combine(today + timedelta(days=approaching_days), time.min, tzinfo=timezone.utc)
 
     total_flats = await db.flats.count_documents({})
+    total_residents = await db.residents.count_documents({"is_active": True})
+    total_payments = await db.payments.count_documents({"entry_type": {"$ne": "reversal"}})
     bills = await db.bills.find().to_list(length=5000)
 
     undistributed = 0
@@ -57,7 +59,9 @@ async def get_billing_summary(approaching_days: int = 5):
 
     return {
         "total_flats": total_flats,
+        "total_residents": total_residents,
         "total_bills": len(bills),
+        "total_payments": total_payments,
         "undistributed_bills": undistributed,
         "within_deadline_bills": within_deadline,
         "approaching_deadline_bills": approaching_deadline,
