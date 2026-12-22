@@ -1,0 +1,28 @@
+# Environments & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Private templates, uploads & generated documents (never commit resident data)
+backend/templates/*.xlsm
+backend/templates/*.xlsx
+backend/templates/*.docx
+backend/storage/
+*.xlsm
+*.xlsx
+*.pdf
+!backend/templates/.gitkeep
+!backend/storage/.gitkeep

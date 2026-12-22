@@ -1,0 +1,72 @@
+from pymongo import ASCENDING, IndexModel
+from pymongo.asynchronous.database import AsyncDatabase
+
+
+async def ensure_indexes(db: AsyncDatabase) -> None:
+    """Create all required unique and query indexes idempotently."""
+    await db.admin_users.create_indexes([
+        IndexModel([("username", ASCENDING)], unique=True),
+    ])
+    await db.billing_settings.create_indexes([
+        IndexModel([("code", ASCENDING)], unique=True),
+    ])
+    await db.flats.create_indexes([
+        IndexModel([("flat_number", ASCENDING)], unique=True),
+    ])
+    await db.residents.create_indexes([
+        IndexModel([("flat_id", ASCENDING), ("is_active", ASCENDING)]),
+    ])
+    await db.bills.create_indexes([
+        IndexModel([("bill_number", ASCENDING)], unique=True),
+        IndexModel([("flat_id", ASCENDING), ("period_year", ASCENDING), ("period_month", ASCENDING)], unique=True),
+        IndexModel([("distribution_status", ASCENDING), ("due_date", ASCENDING)]),
+        IndexModel([("flat_id", ASCENDING), ("status", ASCENDING)]),
+    ])
+    await db.bill_distributions.create_indexes([
+        IndexModel([("bill_id", ASCENDING)], unique=True),
+        IndexModel([("flat_id", ASCENDING), ("distribution_date", ASCENDING)]),
+    ])
+    await db.interest_ledger.create_indexes([
+        IndexModel(
+            [("bill_id", ASCENDING), ("period_start_date", ASCENDING), ("period_end_date", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"entry_type": "accrual"},
+            name="uniq_bill_accrual_period",
+        ),
+        IndexModel(
+            [
+                ("bill_id", ASCENDING),
+                ("entry_type", ASCENDING),
+                ("trigger_reference_id", ASCENDING),
+                ("period_start_date", ASCENDING),
+                ("period_end_date", ASCENDING),
+            ],
+            unique=True,
+            partialFilterExpression={"trigger_reference_id": {"$exists": True}},
+            name="uniq_bill_reconciliation_ref",
+        ),
+        IndexModel([("flat_id", ASCENDING), ("period_start_date", ASCENDING)]),
+    ])
+    await db.payments.create_indexes([
+        IndexModel([("flat_id", ASCENDING), ("effective_payment_date", ASCENDING)]),
+        IndexModel(
+            [("idempotency_key", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"idempotency_key": {"$type": "string"}},
+            name="uniq_payment_idempotency_key",
+        ),
+    ])
+    await db.payment_allocations.create_indexes([
+        IndexModel([("payment_id", ASCENDING)]),
+        IndexModel([("bill_id", ASCENDING)]),
+    ])
+    await db.receipts.create_indexes([
+        IndexModel([("receipt_number", ASCENDING)], unique=True),
+        IndexModel([("payment_id", ASCENDING)], unique=True),
+    ])
+    await db.import_batches.create_indexes([
+        IndexModel([("file_hash", ASCENDING)]),
+    ])
+    await db.audit_logs.create_indexes([
+        IndexModel([("created_at", ASCENDING), ("action", ASCENDING)]),
+    ])

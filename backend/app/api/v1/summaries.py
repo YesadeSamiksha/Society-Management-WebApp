@@ -1,0 +1,61 @@
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from fastapi import APIRouter, Depends
+
+from app.core.security import get_current_admin
+from app.db.client import get_db
+from app.db.decimal_utils import round_currency, to_decimal
+
+router = APIRouter(prefix="/summaries", tags=["summaries"], dependencies=[Depends(get_current_admin)])
+
+
+@router.get("/overview")
+async def get_billing_summary(approaching_days: int = 5):
+    db = get_db()
+    today = date.today()
+    today_dt = datetime.combine(today, time.min, tzinfo=timezone.utc)
+    approaching_dt = datetime.combine(today + timedelta(days=approaching_days), time.min, tzinfo=timezone.utc)
+
+    total_flats = await db.flats.count_documents({})
+    bills = await db.bills.find().to_list(length=5000)
+
+    undistributed = 0
+    within_deadline = 0
+    approaching_deadline = 0
+    overdue = 0
+    outstanding_principal = Decimal("0.00")
+    accumulated_interest = Decimal("0.00")
+    total_due = Decimal("0.00")
+    total_collected = Decimal("0.00")
+
+    for b in bills:
+        outstanding_principal += to_decimal(b.get("previous_outstanding_principal", "0.00"))
+        accumulated_interest += to_decimal(b.get("accumulated_interest", "0.00"))
+        total_due += to_decimal(b.get("balance_due", "0.00"))
+        total_collected += to_decimal(b.get("paid_amount", "0.00"))
+
+        if b.get("status") == "paid":
+            continue
+        if b.get("distribution_status") == "undistributed":
+            undistributed += 1
+        elif b.get("due_date"):
+            due_dt = b["due_date"]
+            if due_dt < today_dt:
+                overdue += 1
+            elif due_dt <= approaching_dt:
+                approaching_deadline += 1
+            else:
+                within_deadline += 1
+
+    return {
+        "total_flats": total_flats,
+        "total_bills": len(bills),
+        "undistributed_bills": undistributed,
+        "within_deadline_bills": within_deadline,
+        "approaching_deadline_bills": approaching_deadline,
+        "overdue_bills": overdue,
+        "outstanding_principal": str(round_currency(outstanding_principal)),
+        "accumulated_interest": str(round_currency(accumulated_interest)),
+        "total_amount_due": str(round_currency(total_due)),
+        "total_collected": str(round_currency(total_collected)),
+    }
