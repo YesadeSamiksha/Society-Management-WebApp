@@ -24,17 +24,34 @@ from app.services.document_service import PdfConversionUnavailableError
 router = APIRouter(prefix="/billing", tags=["billing"], dependencies=[Depends(get_current_admin)])
 
 
-def _serialize_bill(d: dict) -> dict:
+def _serialize_bill(
+    d: dict,
+    flat_number: str = "",
+    resident_name: str = "",
+) -> dict:
     return {
         "id": str(d["_id"]),
         "bill_number": d["bill_number"],
         "flat_id": str(d["flat_id"]),
+        "flat_number": flat_number,
+        "resident_name": resident_name,
         "period_year": d["period_year"],
         "period_month": d["period_month"],
         "bill_month_label": d.get("bill_month_label", ""),
         "bill_date": d["bill_date"].date().isoformat(),
+        "line_items": [
+            {
+                "code": li["code"],
+                "description": li["description"],
+                "amount": str(round_currency(to_decimal(li["amount"]))),
+            }
+            for li in d.get("line_items", [])
+        ],
         "previous_outstanding_principal": str(round_currency(to_decimal(d["previous_outstanding_principal"]))),
         "current_charges": str(round_currency(to_decimal(d["current_charges"]))),
+        "unpaid_current_charges": str(
+            round_currency(to_decimal(d["current_charges"]) - to_decimal(d.get("paid_current_charges", "0.00")))
+        ),
         "accumulated_interest": str(round_currency(to_decimal(d["accumulated_interest"]))),
         "total_payable": str(round_currency(to_decimal(d["total_payable"]))),
         "paid_amount": str(round_currency(to_decimal(d.get("paid_amount", "0.00")))),
@@ -50,21 +67,58 @@ def _serialize_bill(d: dict) -> dict:
         "interest_accrual_start_date": (
             d["interest_accrual_start_date"].date().isoformat() if d.get("interest_accrual_start_date") else None
         ),
+        "days_overdue": (
+            max(0, (date.today() - d["due_date"].date()).days)
+            if d.get("due_date")
+            and d.get("balance_reconciled", True) is not False
+            and d.get("status") != "paid"
+            else None
+        ),
         "status": d["status"],
+        "original_amount_in_words": d.get("original_amount_in_words", d.get("amount_in_words", "")),
         "amount_in_words": d.get("amount_in_words", ""),
     }
 
 
 @router.get("/bills")
-async def list_bills(distribution_status: str | None = None, status: str | None = None):
+async def list_bills(
+    distribution_status: str | None = None,
+    status: str | None = None,
+    period_year: int | None = None,
+    period_month: int | None = None,
+    search: str | None = None,
+):
     db = get_db()
-    query = {}
+    query: dict = {}
     if distribution_status:
         query["distribution_status"] = distribution_status
     if status:
         query["status"] = status
+    if period_year is not None:
+        query["period_year"] = period_year
+    if period_month is not None:
+        query["period_month"] = period_month
+
     docs = await db.bills.find(query).sort("generated_at", -1).to_list(length=1000)
-    return [_serialize_bill(d) for d in docs]
+    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=500)}
+    residents_by_id = {r["_id"]: r for r in await db.residents.find().to_list(length=1000)}
+
+    q = search.strip().lower() if search and search.strip() else None
+    results = []
+    for d in docs:
+        flat = flats_by_id.get(d["flat_id"], {})
+        res = residents_by_id.get(d.get("resident_id"), {}) if d.get("resident_id") else {}
+        flat_num = flat.get("flat_number", "")
+        res_name = res.get("full_name", "")
+        if q and (
+            q not in d["bill_number"].lower()
+            and q not in flat_num.lower()
+            and q not in res_name.lower()
+            and q not in d.get("bill_month_label", "").lower()
+        ):
+            continue
+        results.append(_serialize_bill(d, flat_number=flat_num, resident_name=res_name))
+    return results
 
 
 @router.post("/bills", status_code=201)
@@ -135,18 +189,33 @@ async def list_interest_ledger(flat_id: str | None = None, bill_id: str | None =
     if bill_id and ObjectId.is_valid(bill_id):
         query["bill_id"] = ObjectId(bill_id)
     docs = await db.interest_ledger.find(query).sort("posted_at", -1).to_list(length=1000)
-    return [
-        {
+    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=500)}
+    bills_by_id = {b["_id"]: b for b in await db.bills.find().to_list(length=2000)}
+
+    results = []
+    for d in docs:
+        principal = to_decimal(d["outstanding_principal_snapshot"])
+        rate = to_decimal(d.get("annual_rate", "0.12"))
+        basis = to_decimal(d.get("day_count_basis", 360))
+        daily_amt = (principal * rate) / basis
+        flat = flats_by_id.get(d["flat_id"], {})
+        bill = bills_by_id.get(d["bill_id"], {})
+        results.append({
             "id": str(d["_id"]),
             "bill_id": str(d["bill_id"]),
+            "bill_number": bill.get("bill_number", ""),
             "flat_id": str(d["flat_id"]),
+            "flat_number": flat.get("flat_number", ""),
+            "entry_type": d.get("entry_type", "accrual"),
             "period_start_date": d["period_start_date"].date().isoformat(),
             "period_end_date": d["period_end_date"].date().isoformat(),
             "eligible_overdue_days": d["eligible_overdue_days"],
-            "outstanding_principal_snapshot": str(round_currency(to_decimal(d["outstanding_principal_snapshot"]))),
+            "outstanding_principal_snapshot": str(round_currency(principal)),
+            "annual_rate": str(rate),
+            "daily_interest_amount": str(round_currency(daily_amt)),
             "calculated_interest": str(round_currency(to_decimal(d["calculated_interest"]))),
             "trigger_type": d.get("trigger_type"),
+            "trigger_reference_id": str(d["trigger_reference_id"]) if d.get("trigger_reference_id") else None,
             "posted_at": d["posted_at"],
-        }
-        for d in docs
-    ]
+        })
+    return results

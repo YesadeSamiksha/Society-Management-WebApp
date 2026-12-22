@@ -21,6 +21,10 @@ class ExcelInspectResponse(BaseModel):
     total_rows: int
     valid_rows: int
     error_rows: int
+    estimated_flats_count: int = 0
+    estimated_residents_count: int = 0
+    estimated_bills_count: int = 0
+    estimated_historical_payments_count: int = 0
     duplicate_file_warning: bool = False
     unsupported_extensions_warnings: List[str] = []
     rows: List[ExcelRowValidationResult]

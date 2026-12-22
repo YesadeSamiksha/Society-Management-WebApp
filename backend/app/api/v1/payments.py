@@ -1,4 +1,5 @@
 from typing import Literal
+from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from app.core.security import get_current_admin
@@ -17,26 +18,143 @@ router = APIRouter(prefix="/payments", tags=["payments"], dependencies=[Depends(
 
 
 @router.get("")
-async def list_payments():
+async def list_payments(
+    search: str | None = None,
+    payment_mode: str | None = None,
+    entry_type: str | None = None,
+):
     db = get_db()
-    docs = await db.payments.find().sort("effective_payment_date", -1).to_list(length=1000)
-    return [
-        {
+    query: dict = {}
+    if payment_mode:
+        query["payment_mode"] = payment_mode
+    if entry_type:
+        query["entry_type"] = entry_type
+
+    docs = await db.payments.find(query).sort("effective_payment_date", -1).to_list(length=1000)
+    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=500)}
+    bills_by_id = {b["_id"]: b for b in await db.bills.find().to_list(length=2000)}
+    residents_by_id = {r["_id"]: r for r in await db.residents.find().to_list(length=1000)}
+
+    reversed_ids = {
+        d["reverses_payment_id"]
+        for d in await db.payments.find({"entry_type": "reversal"}).to_list(length=1000)
+        if d.get("reverses_payment_id")
+    }
+
+    q = search.strip().lower() if search and search.strip() else None
+    results = []
+    for d in docs:
+        flat = flats_by_id.get(d["flat_id"], {})
+        bill = bills_by_id.get(d["bill_id"], {})
+        res = residents_by_id.get(bill.get("resident_id"), {}) if bill.get("resident_id") else {}
+        flat_num = flat.get("flat_number", "")
+        res_name = res.get("full_name", "")
+        bill_num = bill.get("bill_number", "")
+
+        if q and (
+            q not in d["receipt_number"].lower()
+            and q not in flat_num.lower()
+            and q not in res_name.lower()
+            and q not in bill_num.lower()
+            and q not in (d.get("reference_number") or "").lower()
+        ):
+            continue
+
+        is_rev = d["_id"] in reversed_ids
+        alloc_status = d.get(
+            "allocation_status",
+            "unallocated" if d["allocation_mode"] == "UNALLOCATED_HISTORICAL" else "allocated",
+        )
+        results.append({
             "id": str(d["_id"]),
             "entry_type": d.get("entry_type", "payment"),
             "flat_id": str(d["flat_id"]),
+            "flat_number": flat_num,
+            "resident_name": res_name,
             "bill_id": str(d["bill_id"]),
+            "bill_number": bill_num,
             "effective_payment_date": d["effective_payment_date"].date().isoformat(),
             "recorded_at": d["recorded_at"],
             "amount": str(round_currency(to_decimal(d["amount"]))),
             "payment_mode": d["payment_mode"],
             "reference_number": d.get("reference_number"),
+            "remarks": d.get("remarks"),
             "allocation_mode": d["allocation_mode"],
+            "allocation_status": alloc_status,
             "policy_version": d["policy_version"],
             "receipt_number": d["receipt_number"],
-        }
-        for d in docs
-    ]
+            "is_reversed": is_rev,
+            "reverses_payment_id": str(d["reverses_payment_id"]) if d.get("reverses_payment_id") else None,
+            "reason": d.get("reason"),
+            "needs_admin_review": d.get("needs_admin_review", False),
+            "possible_duplicate": d.get("possible_duplicate", False),
+        })
+    return results
+
+
+@router.get("/{payment_id}")
+async def get_payment_detail(payment_id: str):
+    db = get_db()
+    if not ObjectId.is_valid(payment_id):
+        raise HTTPException(status_code=404, detail="Payment not found.")
+    pay_oid = ObjectId(payment_id)
+    d = await db.payments.find_one({"_id": pay_oid})
+    if not d:
+        raise HTTPException(status_code=404, detail="Payment not found.")
+
+    flat = await db.flats.find_one({"_id": d["flat_id"]}) or {}
+    bill = await db.bills.find_one({"_id": d["bill_id"]}) or {}
+    res = (
+        await db.residents.find_one({"_id": bill["resident_id"]})
+        if bill.get("resident_id")
+        else None
+    ) or {}
+    allocs = await db.payment_allocations.find({"payment_id": pay_oid}).to_list(length=20)
+    reversal = await db.payments.find_one({"entry_type": "reversal", "reverses_payment_id": pay_oid})
+
+    return {
+        "id": str(d["_id"]),
+        "entry_type": d.get("entry_type", "payment"),
+        "flat_id": str(d["flat_id"]),
+        "flat_number": flat.get("flat_number", ""),
+        "resident_name": res.get("full_name", ""),
+        "bill_id": str(d["bill_id"]),
+        "bill_number": bill.get("bill_number", ""),
+        "bill_month_label": bill.get("bill_month_label", ""),
+        "effective_payment_date": d["effective_payment_date"].date().isoformat(),
+        "recorded_at": d["recorded_at"],
+        "amount": str(round_currency(to_decimal(d["amount"]))),
+        "payment_mode": d["payment_mode"],
+        "reference_number": d.get("reference_number"),
+        "remarks": d.get("remarks"),
+        "allocation_mode": d["allocation_mode"],
+        "allocation_status": d.get(
+            "allocation_status",
+            "unallocated" if d["allocation_mode"] == "UNALLOCATED_HISTORICAL" else "allocated",
+        ),
+        "policy_version": d["policy_version"],
+        "receipt_number": d["receipt_number"],
+        "needs_admin_review": d.get("needs_admin_review", False),
+        "allocations": [
+            {
+                "id": str(a["_id"]),
+                "bucket": a["bucket"],
+                "amount": str(round_currency(to_decimal(a["amount"]))),
+            }
+            for a in allocs
+        ],
+        "reversal": (
+            {
+                "id": str(reversal["_id"]),
+                "receipt_number": reversal["receipt_number"],
+                "reason": reversal.get("reason"),
+                "recorded_at": reversal["recorded_at"],
+                "recorded_by": reversal.get("recorded_by"),
+            }
+            if reversal
+            else None
+        ),
+    }
 
 
 @router.post("", status_code=201)

@@ -5,18 +5,15 @@ import {
   clearStoredToken,
   getStoredToken,
 } from "./api/client";
+import { BillsManagement } from "./components/BillsManagement";
 import { Dashboard } from "./components/Dashboard";
+import { ExcelManagement } from "./components/ExcelManagement";
 import { Layout } from "./components/Layout";
 import { LoginScreen } from "./components/LoginScreen";
+import { OutstandingDues } from "./components/OutstandingDues";
+import { PaymentsManagement } from "./components/PaymentsManagement";
 import { ResidentsFlats } from "./components/ResidentsFlats";
 import type { AdminUser, NavSection } from "./types/api";
-
-const COMING_SOON_DESCRIPTIONS: Record<Exclude<NavSection, "dashboard" | "residents_flats">, string> = {
-  bills: "Bill generation, distribution date recording, and Word/PDF downloads will be implemented in the next phase.",
-  payments: "Manual payment allocation recording and receipt downloads will be implemented in the next phase.",
-  outstanding_dues: "Flat-wise outstanding dues and interest ledger views will be implemented in the next phase.",
-  excel: "Workbook inspection, staged import, and XLSM/XLSX/CSV export will be implemented in the next phase.",
-};
 
 export default function App() {
   const [adminUser, setAdminUser] = useState<AdminUser | null>(null);
@@ -88,11 +85,14 @@ export default function App() {
         <Dashboard />
       ) : section === "residents_flats" ? (
         <ResidentsFlats />
+      ) : section === "bills" ? (
+        <BillsManagement />
+      ) : section === "payments" ? (
+        <PaymentsManagement />
+      ) : section === "outstanding_dues" ? (
+        <OutstandingDues />
       ) : (
-        <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-2">
-          <h3 className="text-base font-semibold text-slate-900">Coming Soon</h3>
-          <p className="text-sm text-slate-600">{COMING_SOON_DESCRIPTIONS[section]}</p>
-        </div>
+        <ExcelManagement />
       )}
     </Layout>
   );

@@ -344,6 +344,11 @@ async def inspect_and_stage_excel(
 
     valid_count = sum(1 for r in validation_summary if r["is_valid"])
     error_count = len(validation_summary) - valid_count
+    valid_parsed = [r["parsed"] for r in parsed_rows if r["is_valid"]]
+    est_flats = len({p["flat_number"] for p in valid_parsed if p.get("flat_number")})
+    est_residents = len({p["flat_number"] for p in valid_parsed if p.get("resident_name")})
+    est_bills = len(valid_parsed)
+    est_hist_payments = sum(1 for p in valid_parsed if p["paid_amount"] > Decimal("0.00"))
 
     batch_doc = {
         "filename": Path(filename).name,
@@ -379,6 +384,10 @@ async def inspect_and_stage_excel(
         "total_rows": len(validation_summary),
         "valid_rows": valid_count,
         "error_rows": error_count,
+        "estimated_flats_count": est_flats,
+        "estimated_residents_count": est_residents,
+        "estimated_bills_count": est_bills,
+        "estimated_historical_payments_count": est_hist_payments,
         "duplicate_file_warning": duplicate_file_warning,
         "unsupported_extensions_warnings": unsupported_warnings,
         "rows": validation_summary,
