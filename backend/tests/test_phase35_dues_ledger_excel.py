@@ -133,3 +133,106 @@ def test_excel_inspect_pii_exclusion_commit_and_exports_via_api(phase35_client):
         assert len(dl.content) > 0
         if fmt == "csv":
             assert "X-Export-Warnings" in dl.headers
+
+
+def test_summary_totals_exclude_unreconciled_and_match_reconciled_bills(phase35_client):
+    from datetime import datetime, timedelta, timezone
+    from app.db.decimal_utils import to_decimal128
+
+    tc, db = phase35_client
+    f_id = ObjectId()
+    db.flats.docs.append({"_id": f_id, "flat_number": "Z-888", "status": "occupied", "created_at": datetime.now(timezone.utc)})
+
+    past_due = datetime.now(timezone.utc) - timedelta(days=5)
+    future_due = datetime.now(timezone.utc) + timedelta(days=10)
+
+    # 1. Paid bill
+    db.bills.docs.append({
+        "_id": ObjectId(), "bill_number": "B-PAID", "flat_id": f_id, "period_year": 2026, "period_month": 1,
+        "bill_month_label": "Jan 26", "bill_date": datetime.now(timezone.utc), "line_items": [],
+        "previous_outstanding_principal": to_decimal128("0.00"), "current_charges": to_decimal128("880.00"),
+        "paid_current_charges": to_decimal128("880.00"), "accumulated_interest": to_decimal128("0.00"),
+        "total_payable": to_decimal128("880.00"), "paid_amount": to_decimal128("880.00"),
+        "balance_due": to_decimal128("0.00"), "balance_reconciled": True, "distribution_status": "distributed",
+        "due_date": past_due, "status": "paid", "generated_at": datetime.now(timezone.utc),
+    })
+    # 2. Partially paid bill
+    db.bills.docs.append({
+        "_id": ObjectId(), "bill_number": "B-PART", "flat_id": f_id, "period_year": 2026, "period_month": 2,
+        "bill_month_label": "Feb 26", "bill_date": datetime.now(timezone.utc), "line_items": [],
+        "previous_outstanding_principal": to_decimal128("600.00"), "current_charges": to_decimal128("750.00"),
+        "paid_current_charges": to_decimal128("450.00"), "accumulated_interest": to_decimal128("20.00"),
+        "total_payable": to_decimal128("1370.00"), "paid_amount": to_decimal128("450.00"),
+        "balance_due": to_decimal128("920.00"), "balance_reconciled": True, "distribution_status": "distributed",
+        "due_date": future_due, "status": "partial", "generated_at": datetime.now(timezone.utc),
+    })
+    # 3. Overdue bill
+    db.bills.docs.append({
+        "_id": ObjectId(), "bill_number": "B-OVER", "flat_id": f_id, "period_year": 2026, "period_month": 3,
+        "bill_month_label": "Mar 26", "bill_date": datetime.now(timezone.utc), "line_items": [],
+        "previous_outstanding_principal": to_decimal128("1000.00"), "current_charges": to_decimal128("750.00"),
+        "paid_current_charges": to_decimal128("0.00"), "accumulated_interest": to_decimal128("10.00"),
+        "total_payable": to_decimal128("1760.00"), "paid_amount": to_decimal128("0.00"),
+        "balance_due": to_decimal128("1760.00"), "balance_reconciled": True, "distribution_status": "distributed",
+        "due_date": past_due, "status": "overdue", "generated_at": datetime.now(timezone.utc),
+    })
+    # 4. Undistributed bill
+    db.bills.docs.append({
+        "_id": ObjectId(), "bill_number": "B-UND", "flat_id": f_id, "period_year": 2026, "period_month": 4,
+        "bill_month_label": "Apr 26", "bill_date": datetime.now(timezone.utc), "line_items": [],
+        "previous_outstanding_principal": to_decimal128("0.00"), "current_charges": to_decimal128("880.00"),
+        "paid_current_charges": to_decimal128("0.00"), "accumulated_interest": to_decimal128("0.00"),
+        "total_payable": to_decimal128("880.00"), "paid_amount": to_decimal128("0.00"),
+        "balance_due": to_decimal128("880.00"), "balance_reconciled": True, "distribution_status": "undistributed",
+        "due_date": None, "status": "undistributed", "generated_at": datetime.now(timezone.utc),
+    })
+    # 5. Unreconciled historical bill (must NEVER be counted as 0 or in totals)
+    db.bills.docs.append({
+        "_id": ObjectId(), "bill_number": "B-UNREC", "flat_id": f_id, "period_year": 2026, "period_month": 5,
+        "bill_month_label": "May 26", "bill_date": datetime.now(timezone.utc), "line_items": [],
+        "previous_outstanding_principal": to_decimal128("1000.00"), "current_charges": to_decimal128("880.00"),
+        "paid_current_charges": to_decimal128("0.00"), "accumulated_interest": to_decimal128("0.00"),
+        "total_payable": to_decimal128("1880.00"), "paid_amount": to_decimal128("500.00"),
+        "balance_due": None, "balance_reconciled": False, "distribution_status": "undistributed",
+        "due_date": None, "status": "unreconciled_historical", "generated_at": datetime.now(timezone.utc),
+    })
+
+    summary = tc.get("/api/v1/summaries/overview").json()
+    assert summary["outstanding_principal"] == "1600.00"
+    assert summary["accumulated_interest"] == "30.00"
+    assert summary["total_amount_due"] == "3560.00"
+    assert summary["unreconciled_bills"] == 1
+    assert summary["unreconciled_original_total"] == "1880.00"
+
+    bills = {b["bill_number"]: b for b in tc.get("/api/v1/billing/bills").json()}
+    assert bills["B-OVER"]["days_overdue"] >= 5
+    assert bills["B-PAID"]["days_overdue"] is None
+    assert bills["B-UND"]["days_overdue"] is None
+    assert bills["B-UNREC"]["days_overdue"] is None
+    assert bills["B-UNREC"]["balance_due"] is None
+
+
+def test_csv_import_preserves_positional_mapping_and_financial_safeguards(phase35_client):
+    import csv
+    tc, db = phase35_client
+    row = _valid_row(flat_no="Z/960", bill_no=2701960, paid=500)
+    row[7] = "01-01-2027"
+    row[19] = "10-01-2027"
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(excel_service._EXCEL_HEADERS_A_TO_AK)
+    w.writerow(row)
+    csv_bytes = buf.getvalue().encode("utf-8")
+
+    resp = tc.post(
+        "/api/v1/excel/inspect",
+        files={"file": ("synthetic.csv", io.BytesIO(csv_bytes), "text/csv")},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["valid_rows"] == 1
+    assert resp.json()["estimated_historical_payments_count"] == 1
+
+    comm = tc.post(f"/api/v1/excel/import/{resp.json()['batch_id']}", json={"on_duplicate": "skip"})
+    assert comm.status_code == 200
+    assert comm.json()["payments_imported_unallocated"] == 1
+    assert db.payments.docs[0]["allocation_mode"] == "UNALLOCATED_HISTORICAL"
