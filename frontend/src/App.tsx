@@ -8,10 +8,10 @@ import {
 import { Dashboard } from "./components/Dashboard";
 import { Layout } from "./components/Layout";
 import { LoginScreen } from "./components/LoginScreen";
+import { ResidentsFlats } from "./components/ResidentsFlats";
 import type { AdminUser, NavSection } from "./types/api";
 
-const COMING_SOON_DESCRIPTIONS: Record<Exclude<NavSection, "dashboard">, string> = {
-  residents_flats: "Flat and resident directory management will be implemented in the next phase.",
+const COMING_SOON_DESCRIPTIONS: Record<Exclude<NavSection, "dashboard" | "residents_flats">, string> = {
   bills: "Bill generation, distribution date recording, and Word/PDF downloads will be implemented in the next phase.",
   payments: "Manual payment allocation recording and receipt downloads will be implemented in the next phase.",
   outstanding_dues: "Flat-wise outstanding dues and interest ledger views will be implemented in the next phase.",
@@ -86,6 +86,8 @@ export default function App() {
     >
       {section === "dashboard" ? (
         <Dashboard />
+      ) : section === "residents_flats" ? (
+        <ResidentsFlats />
       ) : (
         <div className="bg-white rounded-xl border border-slate-200 p-6 space-y-2">
           <h3 className="text-base font-semibold text-slate-900">Coming Soon</h3>
