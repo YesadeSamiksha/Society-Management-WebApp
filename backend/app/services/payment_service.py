@@ -102,6 +102,8 @@ async def record_payment(db: AsyncDatabase, req: PaymentCreateRequest, actor: st
         bill = await db.bills.find_one({"_id": bill_oid, "flat_id": flat_oid}, session=session)
         if not bill:
             raise ValueError("Bill not found for the specified flat.")
+        if bill.get("balance_reconciled") is False or bill.get("status") == "unreconciled_historical":
+            raise ValueError("Cannot record a new payment on an unreconciled historical bill.")
 
         bill_version = int(bill.get("version", 0))
         old_principal = to_decimal(bill["previous_outstanding_principal"])

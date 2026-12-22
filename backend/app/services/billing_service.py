@@ -175,7 +175,13 @@ async def accrue_interest_for_bill(db: AsyncDatabase, bill_oid: ObjectId, as_of_
     async def _tx(session: AsyncClientSession) -> Decimal | None:
         now_utc = datetime.now(timezone.utc)
         bill = await db.bills.find_one({"_id": bill_oid}, session=session)
-        if not bill or bill.get("distribution_status") != "distributed" or bill.get("status") == "paid":
+        if (
+            not bill
+            or bill.get("distribution_status") != "distributed"
+            or bill.get("status") == "paid"
+            or bill.get("balance_reconciled") is False
+            or bill.get("status") == "unreconciled_historical"
+        ):
             return None
 
         bill_version = int(bill.get("version", 0))

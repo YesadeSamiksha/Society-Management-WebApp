@@ -38,7 +38,12 @@ def _serialize_bill(d: dict) -> dict:
         "accumulated_interest": str(round_currency(to_decimal(d["accumulated_interest"]))),
         "total_payable": str(round_currency(to_decimal(d["total_payable"]))),
         "paid_amount": str(round_currency(to_decimal(d.get("paid_amount", "0.00")))),
-        "balance_due": str(round_currency(to_decimal(d["balance_due"]))),
+        "balance_due": (
+            str(round_currency(to_decimal(d["balance_due"])))
+            if d.get("balance_due") is not None
+            else None
+        ),
+        "balance_reconciled": d.get("balance_reconciled", True),
         "distribution_status": d.get("distribution_status", "undistributed"),
         "distribution_date": d["distribution_date"].date().isoformat() if d.get("distribution_date") else None,
         "due_date": d["due_date"].date().isoformat() if d.get("due_date") else None,

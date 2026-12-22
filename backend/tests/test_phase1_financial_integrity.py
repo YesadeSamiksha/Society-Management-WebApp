@@ -32,6 +32,9 @@ class _FakeCursor:
     def __init__(self, docs):
         self._docs = docs
 
+    def sort(self, *args, **kwargs):
+        return self
+
     async def to_list(self, length=None):
         return [copy.deepcopy(d) for d in self._docs[:length]]
 
@@ -69,6 +72,10 @@ class _FakeCollection:
             if _match(d, q) and d.get(field) not in seen:
                 seen.append(d.get(field))
         return seen
+
+    async def count_documents(self, query=None):
+        q = query or {}
+        return sum(1 for d in self.docs if _match(d, q))
 
     async def insert_one(self, doc, session=None):
         new_doc = copy.deepcopy(doc)

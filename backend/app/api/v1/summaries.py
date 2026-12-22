@@ -23,16 +23,24 @@ async def get_billing_summary(approaching_days: int = 5):
     within_deadline = 0
     approaching_deadline = 0
     overdue = 0
+    unreconciled_bills = 0
     outstanding_principal = Decimal("0.00")
     accumulated_interest = Decimal("0.00")
     total_due = Decimal("0.00")
     total_collected = Decimal("0.00")
+    unreconciled_original_total = Decimal("0.00")
 
     for b in bills:
+        total_collected += to_decimal(b.get("paid_amount", "0.00"))
+
+        if b.get("balance_reconciled") is False or b.get("balance_due") is None or b.get("status") == "unreconciled_historical":
+            unreconciled_bills += 1
+            unreconciled_original_total += to_decimal(b.get("total_payable", "0.00"))
+            continue
+
         outstanding_principal += to_decimal(b.get("previous_outstanding_principal", "0.00"))
         accumulated_interest += to_decimal(b.get("accumulated_interest", "0.00"))
-        total_due += to_decimal(b.get("balance_due", "0.00"))
-        total_collected += to_decimal(b.get("paid_amount", "0.00"))
+        total_due += to_decimal(b["balance_due"])
 
         if b.get("status") == "paid":
             continue
@@ -54,8 +62,10 @@ async def get_billing_summary(approaching_days: int = 5):
         "within_deadline_bills": within_deadline,
         "approaching_deadline_bills": approaching_deadline,
         "overdue_bills": overdue,
+        "unreconciled_bills": unreconciled_bills,
         "outstanding_principal": str(round_currency(outstanding_principal)),
         "accumulated_interest": str(round_currency(accumulated_interest)),
         "total_amount_due": str(round_currency(total_due)),
+        "unreconciled_original_total": str(round_currency(unreconciled_original_total)),
         "total_collected": str(round_currency(total_collected)),
     }

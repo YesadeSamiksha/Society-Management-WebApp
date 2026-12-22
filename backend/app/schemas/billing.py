@@ -66,7 +66,8 @@ class BillResponse(BaseModel):
     paid_interest: MoneyDecimal
     paid_current_charges: MoneyDecimal
     paid_amount: MoneyDecimal
-    balance_due: MoneyDecimal
+    balance_due: Optional[MoneyDecimal] = None
+    balance_reconciled: bool = True
     distribution_status: Literal["undistributed", "distributed"]
     distribution_date: Optional[date] = None
     due_date: Optional[date] = None
