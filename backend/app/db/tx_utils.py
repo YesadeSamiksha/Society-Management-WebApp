@@ -54,7 +54,7 @@ async def run_in_transaction(
     """
     last_exc: Exception | None = None
     for attempt in range(max_retries):
-        async with await client.start_session() as session:
+        async with client.start_session() as session:
             await _maybe_await(session.start_transaction())
             try:
                 result = await fn(session)

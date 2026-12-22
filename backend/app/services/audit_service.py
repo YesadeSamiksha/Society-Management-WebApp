@@ -17,6 +17,8 @@ _ALLOWED_METADATA_KEYS = frozenset({
     "eligible_overdue_days",
     "rounding_residual",
     "reason",
+    "decision",
+    "balance_reconciled",
     "status",
     "batch_id",
     "valid_rows",

@@ -29,6 +29,18 @@ class PaymentReversalRequest(BaseModel):
     reason: str = Field(..., min_length=3, max_length=300)
 
 
+class HistoricalDuplicateResolutionRequest(BaseModel):
+    idempotency_key: str = Field(..., min_length=8, max_length=128)
+    decision: Literal["confirm_valid", "void_duplicate"]
+    reason: str = Field(..., min_length=3, max_length=300)
+
+
+class HistoricalAllocationRequest(BaseModel):
+    idempotency_key: str = Field(..., min_length=8, max_length=128)
+    reason: str = Field(..., min_length=3, max_length=300)
+    manual_allocation: ManualAllocationInput
+
+
 class PaymentAllocationResponse(BaseModel):
     id: PyObjectId
     payment_id: PyObjectId

@@ -59,6 +59,23 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     await db.payment_allocations.create_indexes([
         IndexModel([("payment_id", ASCENDING)]),
         IndexModel([("bill_id", ASCENDING)]),
+        IndexModel(
+            [("payment_id", ASCENDING), ("bucket", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"entry_type": {"$in": ["allocation", "historical_reconciliation"]}},
+            name="uniq_alloc_payment_bucket",
+        ),
+    ])
+    await db.reconciliation_operations.create_indexes([
+        IndexModel(
+            [("idempotency_key", ASCENDING)],
+            unique=True,
+            name="uniq_recon_idempotency_key",
+        ),
+        IndexModel(
+            [("payment_id", ASCENDING), ("operation_type", ASCENDING)],
+            name="idx_recon_payment_op",
+        ),
     ])
     await db.receipts.create_indexes([
         IndexModel([("receipt_number", ASCENDING)], unique=True),

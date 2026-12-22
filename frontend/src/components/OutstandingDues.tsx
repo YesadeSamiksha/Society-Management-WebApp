@@ -2,10 +2,16 @@ import { useCallback, useEffect, useState } from "react";
 import axios from "axios";
 import { Search, RefreshCw, AlertTriangle } from "lucide-react";
 import { api } from "../api/client";
-import { formatINR } from "../lib/format";
-import type { BillItem, DashboardSummary, InterestLedgerEntry } from "../types/api";
+import { formatINR, formatPaise, parsePaise } from "../lib/format";
+import type {
+  BillItem,
+  DashboardSummary,
+  InterestLedgerEntry,
+  PendingReconciliationBill,
+  PendingReconciliationPayment,
+} from "../types/api";
 
-type SubTab = "dues" | "ledger";
+type SubTab = "dues" | "ledger" | "reconciliation";
 
 function extractError(err: unknown, fallback: string): string {
   if (axios.isAxiosError(err)) {
@@ -20,6 +26,10 @@ export function OutstandingDues() {
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [bills, setBills] = useState<BillItem[]>([]);
   const [ledger, setLedger] = useState<InterestLedgerEntry[]>([]);
+  const [pendingRecon, setPendingRecon] = useState<PendingReconciliationBill[]>([]);
+  const [allocTarget, setAllocTarget] = useState<{ bill: PendingReconciliationBill; pay: PendingReconciliationPayment } | null>(null);
+  const [dupTarget, setDupTarget] = useState<PendingReconciliationPayment | null>(null);
+  const [success, setSuccess] = useState("");
   const [search, setSearch] = useState("");
   const [monthFilter, setMonthFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
@@ -40,14 +50,16 @@ export function OutstandingDues() {
           params.period_month = Number(m);
         }
       }
-      const [sumRes, billsRes, ledgerRes] = await Promise.all([
+      const [sumRes, billsRes, ledgerRes, reconRes] = await Promise.all([
         api.get<DashboardSummary>("/summaries/overview"),
         api.get<BillItem[]>("/billing/bills", { params }),
         api.get<InterestLedgerEntry[]>("/billing/interest/ledger"),
+        api.get<PendingReconciliationBill[]>("/reconciliation/pending"),
       ]);
       setSummary(sumRes.data);
       setBills(billsRes.data);
       setLedger(ledgerRes.data);
+      setPendingRecon(reconRes.data);
     } catch (err) {
       setError(extractError(err, "Failed to load outstanding dues and interest ledger."));
     } finally {
@@ -91,6 +103,15 @@ export function OutstandingDues() {
             }`}
           >
             Interest Ledger ({filteredLedger.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab("reconciliation")}
+            className={`px-3.5 py-1.5 text-sm font-medium rounded-md ${
+              subTab === "reconciliation" ? "bg-slate-900 text-white" : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            Historical Reconciliation ({pendingRecon.length})
           </button>
         </div>
 
@@ -141,6 +162,11 @@ export function OutstandingDues() {
         </div>
       </div>
 
+      {success && (
+        <div className="text-sm text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-2.5">
+          {success}
+        </div>
+      )}
       {error && (
         <div className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-4 py-2.5">
           {error}
@@ -248,7 +274,7 @@ export function OutstandingDues() {
             )}
           </div>
         </>
-      ) : (
+      ) : subTab === "ledger" ? (
         <div className="space-y-3">
           <p className="text-xs text-slate-500">
             Immutable daily simple-interest ledger (12% p.a., 360-day basis, principal only). Entries cannot be edited or deleted.
@@ -309,7 +335,296 @@ export function OutstandingDues() {
             )}
           </div>
         </div>
+      ) : (
+        <div className="space-y-4">
+          {pendingRecon.length === 0 ? (
+            <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
+              No unreconciled historical bills pending review.
+            </div>
+          ) : (
+            pendingRecon.map((b) => (
+              <div key={b.bill_id} className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
+                  <div>
+                    <div className="font-semibold text-slate-900">
+                      {b.flat_number} — Bill #{b.bill_number} ({b.bill_month_label})
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      Original Total: {formatINR(b.total_payable)} | Remaining Principal:{" "}
+                      {formatINR(b.remaining_principal)} | Remaining Hist. Interest: {formatINR(b.remaining_interest)}{" "}
+                      | Remaining Current: {formatINR(b.remaining_current_charges)}
+                    </div>
+                  </div>
+                  <span className="px-2.5 py-0.5 text-xs font-medium rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                    Unreconciled Historical
+                  </span>
+                </div>
+
+                <div className="space-y-2">
+                  {b.payments.map((p) => (
+                    <div
+                      key={p.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs"
+                    >
+                      <div>
+                        <span className="font-semibold text-slate-900">{p.receipt_number}</span> •{" "}
+                        {p.effective_payment_date} • <strong>{formatINR(p.amount)}</strong> ({p.payment_mode})
+                        {p.possible_duplicate && p.duplicate_review_status === "pending_review" && (
+                          <span className="ml-2 px-2 py-0.5 rounded-full bg-red-50 text-red-700 font-medium">
+                            Suspected Duplicate
+                          </span>
+                        )}
+                        <span className="ml-2 text-slate-500">Status: {p.allocation_status}</span>
+                      </div>
+                      <div className="flex gap-2">
+                        {p.possible_duplicate && p.duplicate_review_status === "pending_review" && (
+                          <button
+                            type="button"
+                            onClick={() => setDupTarget(p)}
+                            className="px-2.5 py-1 rounded border border-amber-300 bg-amber-50 text-amber-900 font-medium hover:bg-amber-100"
+                          >
+                            Resolve Duplicate
+                          </button>
+                        )}
+                        {p.allocation_status === "unallocated" &&
+                          !(p.possible_duplicate && p.duplicate_review_status === "pending_review") && (
+                            <button
+                              type="button"
+                              onClick={() => setAllocTarget({ bill: b, pay: p })}
+                              className="px-2.5 py-1 rounded bg-slate-900 text-white font-medium hover:bg-slate-800"
+                            >
+                              Allocate Manually
+                            </button>
+                          )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
       )}
+
+      {allocTarget && (
+        <HistoricalAllocateModal
+          bill={allocTarget.bill}
+          payment={allocTarget.pay}
+          onClose={() => setAllocTarget(null)}
+          onDone={(msg) => {
+            setAllocTarget(null);
+            setSuccess(msg);
+            loadData();
+          }}
+        />
+      )}
+
+      {dupTarget && (
+        <DuplicateResolveModal
+          payment={dupTarget}
+          onClose={() => setDupTarget(null)}
+          onDone={(msg) => {
+            setDupTarget(null);
+            setSuccess(msg);
+            loadData();
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function HistoricalAllocateModal({
+  bill,
+  payment,
+  onClose,
+  onDone,
+}: {
+  bill: PendingReconciliationBill;
+  payment: PendingReconciliationPayment;
+  onClose: () => void;
+  onDone: (msg: string) => void;
+}) {
+  const [pVal, setPVal] = useState("0.00");
+  const [iVal, setIVal] = useState("0.00");
+  const [cVal, setCVal] = useState("0.00");
+  const [reason, setReason] = useState("");
+  const [err, setErr] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const payP = parsePaise(payment.amount) ?? 0;
+  const pP = parsePaise(pVal);
+  const iP = parsePaise(iVal);
+  const cP = parsePaise(cVal);
+  const maxPP = parsePaise(bill.remaining_principal) ?? 0;
+  const maxIP = parsePaise(bill.remaining_interest) ?? 0;
+  const maxCP = parsePaise(bill.remaining_current_charges) ?? 0;
+  const remP = pP !== null && iP !== null && cP !== null ? payP - (pP + iP + cP) : null;
+  const valid =
+    remP === 0 &&
+    pP !== null &&
+    iP !== null &&
+    cP !== null &&
+    pP <= maxPP &&
+    iP <= maxIP &&
+    cP <= maxCP &&
+    reason.trim().length >= 3;
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!valid || pP === null || iP === null || cP === null) return;
+    if (!window.confirm(`Allocate historical payment ${payment.receipt_number} (${formatINR(payment.amount)})?`)) return;
+    setSaving(true);
+    setErr("");
+    try {
+      const res = await api.post<{ balance_reconciled: boolean; balance_due: string | null }>(
+        `/reconciliation/payments/${payment.id}/allocate`,
+        {
+          idempotency_key: crypto.randomUUID(),
+          reason: reason.trim(),
+          manual_allocation: {
+            principal_amount: formatPaise(pP),
+            interest_amount: formatPaise(iP),
+            current_charges_amount: formatPaise(cP),
+          },
+        }
+      );
+      onDone(
+        res.data.balance_reconciled
+          ? `Bill #${bill.bill_number} fully reconciled (Balance Due: ${formatINR(res.data.balance_due)}).`
+          : `Payment ${payment.receipt_number} allocated. Bill remains unreconciled until all payments are resolved.`
+      );
+    } catch (error) {
+      setErr(extractError(error, "Failed to allocate historical payment."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
+      <div className="bg-white rounded-xl border border-slate-200 shadow-lg max-w-lg w-full p-5 space-y-4 text-sm">
+        <div className="flex justify-between border-b pb-2">
+          <h3 className="font-semibold">Allocate Historical Payment {payment.receipt_number}</h3>
+          <button type="button" onClick={onClose} className="text-slate-500">Close</button>
+        </div>
+        <form onSubmit={handleSubmit} className="space-y-3">
+          {err && <div className="p-2 bg-red-50 border border-red-200 text-red-700 rounded">{err}</div>}
+          <div className="text-xs text-slate-600">
+            Payment Amount: <strong>{formatINR(payment.amount)}</strong> | Remaining Unallocated:{" "}
+            <strong>{remP !== null ? `Rs. ${formatPaise(remP)}` : "Invalid"}</strong>
+          </div>
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <label className="block text-xs mb-1">Principal (Max {bill.remaining_principal})</label>
+              <input value={pVal} onChange={(e) => setPVal(e.target.value)} className="w-full border rounded px-2 py-1" />
+            </div>
+            <div>
+              <label className="block text-xs mb-1">Hist. Interest (Max {bill.remaining_interest})</label>
+              <input value={iVal} onChange={(e) => setIVal(e.target.value)} className="w-full border rounded px-2 py-1" />
+            </div>
+            <div>
+              <label className="block text-xs mb-1">Current (Max {bill.remaining_current_charges})</label>
+              <input value={cVal} onChange={(e) => setCVal(e.target.value)} className="w-full border rounded px-2 py-1" />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs mb-1">Reconciliation Reason *</label>
+            <input
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              required
+              placeholder="e.g. Verified against society cashbook"
+              className="w-full border rounded px-2.5 py-1.5"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={onClose} className="px-3 py-1.5 border rounded-lg">Cancel</button>
+            <button type="submit" disabled={!valid || saving} className="px-4 py-1.5 bg-slate-900 text-white rounded-lg disabled:opacity-40">
+              {saving ? "Saving..." : "Confirm Allocation"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function DuplicateResolveModal({
+  payment,
+  onClose,
+  onDone,
+}: {
+  payment: PendingReconciliationPayment;
+  onClose: () => void;
+  onDone: (msg: string) => void;
+}) {
+  const [decision, setDecision] = useState<"confirm_valid" | "void_duplicate">("void_duplicate");
+  const [reason, setReason] = useState("");
+  const [err, setErr] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (reason.trim().length < 3) {
+      setErr("Reason is required.");
+      return;
+    }
+    if (!window.confirm(`Mark ${payment.receipt_number} as ${decision.replace("_", " ")}?`)) return;
+    setSaving(true);
+    setErr("");
+    try {
+      await api.post(`/reconciliation/payments/${payment.id}/resolve-duplicate`, {
+        idempotency_key: crypto.randomUUID(),
+        decision,
+        reason: reason.trim(),
+      });
+      onDone(`Duplicate status resolved for ${payment.receipt_number}.`);
+    } catch (error) {
+      setErr(extractError(error, "Failed to resolve duplicate."));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
+      <div className="bg-white rounded-xl border border-slate-200 shadow-lg max-w-md w-full p-5 space-y-4 text-sm">
+        <div className="flex justify-between border-b pb-2">
+          <h3 className="font-semibold">Resolve Suspected Duplicate ({payment.receipt_number})</h3>
+          <button type="button" onClick={onClose} className="text-slate-500">Close</button>
+        </div>
+        <form onSubmit={handleSubmit} className="space-y-3">
+          {err && <div className="p-2 bg-red-50 border border-red-200 text-red-700 rounded">{err}</div>}
+          <div>
+            <label className="block text-xs font-medium mb-1">Decision *</label>
+            <select
+              value={decision}
+              onChange={(e) => setDecision(e.target.value as "confirm_valid" | "void_duplicate")}
+              className="w-full border rounded px-2.5 py-1.5"
+            >
+              <option value="void_duplicate">Void as Duplicate (Exclude from totals)</option>
+              <option value="confirm_valid">Confirm Valid Payment (Requires allocation)</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-xs font-medium mb-1">Reason *</label>
+            <input
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              required
+              placeholder="e.g. Verified duplicate row in imported sheet"
+              className="w-full border rounded px-2.5 py-1.5"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={onClose} className="px-3 py-1.5 border rounded-lg">Cancel</button>
+            <button type="submit" disabled={saving} className="px-4 py-1.5 bg-slate-900 text-white rounded-lg disabled:opacity-40">
+              {saving ? "Saving..." : "Confirm"}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }

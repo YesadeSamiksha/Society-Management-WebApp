@@ -135,7 +135,7 @@ class _FakeSession:
 
 
 class _FakeClient:
-    async def start_session(self):
+    def start_session(self):
         return _FakeSession()
 
 
@@ -409,7 +409,7 @@ async def test_11_unknown_transaction_commit_result_retries_commit_only():
                 raise _UnknownCommitErr("uncertain commit outcome")
 
     class _SingleSessionClient:
-        async def start_session(self):
+        def start_session(self):
             return _CommitFlakySession()
 
     async def _op(session):

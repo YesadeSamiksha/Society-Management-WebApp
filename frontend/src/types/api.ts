@@ -214,3 +214,36 @@ export interface ExcelImportCommitResponse {
   payments_flagged_for_review: number;
   error_rows_skipped: number;
 }
+
+export interface PendingReconciliationPayment {
+  id: string;
+  receipt_number: string;
+  effective_payment_date: string;
+  amount: string;
+  payment_mode: string;
+  reference_number: string | null;
+  remarks: string | null;
+  allocation_status: string;
+  possible_duplicate: boolean;
+  duplicate_review_status: string;
+}
+
+export interface PendingReconciliationBill {
+  bill_id: string;
+  bill_number: string;
+  bill_month_label: string;
+  flat_id: string;
+  flat_number: string;
+  resident_name: string;
+  total_payable: string;
+  imported_historical_interest: string;
+  remaining_principal: string;
+  remaining_interest: string;
+  remaining_current_charges: string;
+  paid_principal: string;
+  paid_interest: string;
+  paid_current_charges: string;
+  balance_reconciled: boolean;
+  status: string;
+  payments: PendingReconciliationPayment[];
+}

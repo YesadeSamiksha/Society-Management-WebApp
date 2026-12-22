@@ -18,6 +18,8 @@ class Settings(BaseSettings):
 
     MONGODB_URI: str = "mongodb://localhost:27017"
     MONGODB_DB_NAME: str = "society_billing"
+    MONGODB_TEST_DB_NAME: str = "society_management_test"
+    RUN_MONGO_INTEGRATION: str = "0"
 
     ADMIN_USERNAME: str = "admin"
     ADMIN_PASSWORD: str = "admin123"
