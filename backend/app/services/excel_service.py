@@ -694,7 +694,7 @@ async def export_workbook(
     Returns (file_bytes, filename, warnings_list).
     """
     settings = get_settings()
-    template_path = Path(settings.TEMPLATES_DIR) / "Maintaince_Revise12.xlsm"
+    template_path = settings.resolved_templates_dir / "Maintaince_Revise12.xlsm"
     if not template_path.exists():
         raise FileNotFoundError(f"Excel template not found at {template_path}")
 

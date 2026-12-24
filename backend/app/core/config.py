@@ -1,6 +1,17 @@
 from functools import lru_cache
+from pathlib import Path
 from typing import List
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_SECRET_KEYS = {
+    "dev-secret-change-in-production",
+    "change-me-to-a-strong-random-secret",
+}
+_DEFAULT_ADMIN_PASSWORDS = {
+    "admin123",
+    "change-me-admin-password",
+}
 
 
 class Settings(BaseSettings):
@@ -40,6 +51,26 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> List[str]:
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+
+    @property
+    def resolved_templates_dir(self) -> Path:
+        p = Path(self.TEMPLATES_DIR)
+        if p.is_absolute():
+            return p
+        return (BACKEND_ROOT / p).resolve()
+
+    def validate_production_settings(self) -> None:
+        if self.APP_ENV.strip().lower() != "production":
+            return
+        invalid: List[str] = []
+        if not self.SECRET_KEY.strip() or self.SECRET_KEY.strip() in _DEFAULT_SECRET_KEYS:
+            invalid.append("SECRET_KEY")
+        if not self.ADMIN_PASSWORD.strip() or self.ADMIN_PASSWORD.strip() in _DEFAULT_ADMIN_PASSWORDS:
+            invalid.append("ADMIN_PASSWORD")
+        if invalid:
+            raise RuntimeError(
+                f"Production configuration error: {', '.join(invalid)} must be set to non-default values."
+            )
 
 
 @lru_cache

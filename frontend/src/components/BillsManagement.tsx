@@ -72,28 +72,24 @@ export function BillsManagement() {
     loadData();
   }, [loadData]);
 
-  const handleDownload = async (bill: BillItem, format: "docx" | "pdf") => {
+  const handleDownload = async (bill: BillItem) => {
     setError("");
-    setDownloading(`${bill.id}-${format}`);
+    setDownloading(`${bill.id}-docx`);
     try {
       const res = await api.get<Blob>(`/billing/bills/${bill.id}/download`, {
-        params: { format },
+        params: { format: "docx" },
         responseType: "blob",
       });
       const url = window.URL.createObjectURL(res.data);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `Bill_${bill.bill_number}.${format}`;
+      a.download = `Bill_${bill.bill_number}.docx`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
     } catch (err) {
-      if (axios.isAxiosError(err) && err.response?.status === 503) {
-        setError("PDF conversion is unavailable on this server (LibreOffice not installed). Use DOCX download instead.");
-      } else {
-        setError(extractError(err, `Failed to download ${format.toUpperCase()} bill.`));
-      }
+      setError(extractError(err, "Failed to download DOCX bill."));
     } finally {
       setDownloading(null);
     }
@@ -271,7 +267,7 @@ export function BillsManagement() {
                     <button
                       type="button"
                       disabled={downloading === `${b.id}-docx`}
-                      onClick={() => handleDownload(b, "docx")}
+                      onClick={() => handleDownload(b)}
                       className="inline-flex items-center gap-1 text-xs text-slate-700 hover:text-slate-900"
                     >
                       <Download className="w-3.5 h-3.5" /> DOCX
@@ -582,7 +578,7 @@ function BillPreviewModal({
 }: {
   bill: BillItem;
   downloading: string | null;
-  onDownload: (bill: BillItem, format: "docx" | "pdf") => void;
+  onDownload: (bill: BillItem) => void;
   onClose: () => void;
 }) {
   return (
@@ -627,23 +623,20 @@ function BillPreviewModal({
           </div>
         </div>
 
-        <div className="flex justify-end gap-2 border-t pt-3">
-          <button
-            type="button"
-            disabled={downloading === `${bill.id}-docx`}
-            onClick={() => onDownload(bill, "docx")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 rounded-lg hover:bg-slate-50"
-          >
-            <Download className="w-4 h-4" /> Download DOCX
-          </button>
-          <button
-            type="button"
-            disabled={downloading === `${bill.id}-pdf`}
-            onClick={() => onDownload(bill, "pdf")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white rounded-lg hover:bg-slate-800"
-          >
-            <Download className="w-4 h-4" /> Download PDF
-          </button>
+        <div className="border-t pt-3 space-y-2">
+          <p className="text-xs text-slate-500">
+            Download the DOCX file and export it as PDF using Microsoft Word or LibreOffice on your computer.
+          </p>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              disabled={downloading === `${bill.id}-docx`}
+              onClick={() => onDownload(bill)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white rounded-lg hover:bg-slate-800"
+            >
+              <Download className="w-4 h-4" /> Download DOCX
+            </button>
+          </div>
         </div>
       </div>
     </div>

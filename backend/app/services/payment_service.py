@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 from datetime import date, datetime, time, timedelta, timezone
@@ -581,11 +582,14 @@ async def render_and_store_receipt_document(
         resident = await db.residents.find_one({"flat_id": flat["_id"], "is_active": True, "is_primary": True})
 
     allocations = await db.payment_allocations.find({"payment_id": payment_oid}).to_list(length=10)
-    docx_bytes = generate_standalone_receipt_docx(receipt, payment, allocations, bill, flat, resident)
+    docx_bytes = await asyncio.to_thread(
+        generate_standalone_receipt_docx, receipt, payment, allocations, bill, flat, resident
+    )
 
     storage = StorageService()
     docx_key = f"receipts/{receipt['receipt_number']}_{payment_id}.docx"
-    storage.put_bytes(
+    await asyncio.to_thread(
+        storage.put_bytes,
         docx_key,
         docx_bytes,
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -593,9 +597,9 @@ async def render_and_store_receipt_document(
     update_fields: dict = {"docx_storage_key": docx_key}
 
     if fmt == "pdf":
-        pdf_bytes = convert_docx_bytes_to_pdf(docx_bytes)
+        pdf_bytes = await asyncio.to_thread(convert_docx_bytes_to_pdf, docx_bytes)
         pdf_key = f"receipts/{receipt['receipt_number']}_{payment_id}.pdf"
-        storage.put_bytes(pdf_key, pdf_bytes, "application/pdf")
+        await asyncio.to_thread(storage.put_bytes, pdf_key, pdf_bytes, "application/pdf")
         update_fields["pdf_storage_key"] = pdf_key
         await db.receipts.update_one({"_id": receipt["_id"]}, {"$set": update_fields})
         await write_audit_log(

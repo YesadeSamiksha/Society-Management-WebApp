@@ -198,16 +198,15 @@ def test_pdf_download_and_search_filters_and_unreconciled_listing(billing_client
     assert unrec[0]["balance_due"] is None
     assert unrec[0]["balance_reconciled"] is False
 
-    # PDF download returns 503 when LibreOffice is absent
-    pdf_unavail = tc.get(f"/api/v1/billing/bills/{b_id}/download?format=pdf")
-    assert pdf_unavail.status_code == 503
+    # Server-side PDF download is disabled in DOCX-first production workflow
+    pdf_disabled = tc.get(f"/api/v1/billing/bills/{b_id}/download?format=pdf")
+    assert pdf_disabled.status_code == 422
 
-    # PDF download returns 200 with application/pdf when LibreOffice conversion succeeds
-    monkeypatch.setattr("app.services.billing_service.convert_docx_bytes_to_pdf", lambda _: b"%PDF-1.4\n%synthetic\n")
-    pdf_ok = tc.get(f"/api/v1/billing/bills/{b_id}/download?format=pdf")
-    assert pdf_ok.status_code == 200
-    assert pdf_ok.headers["content-type"] == "application/pdf"
-    assert pdf_ok.content.startswith(b"%PDF-1.4")
+    # DOCX download succeeds without LibreOffice
+    docx_ok = tc.get(f"/api/v1/billing/bills/{b_id}/download?format=docx")
+    assert docx_ok.status_code == 200
+    assert docx_ok.headers["content-type"] == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    assert docx_ok.content.startswith(b"PK")
 
     # Original Word template unchanged
     assert hashlib.sha256(tpl_path.read_bytes()).hexdigest() == orig_hash

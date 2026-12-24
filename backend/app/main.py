@@ -41,6 +41,7 @@ async def _bootstrap_defaults(db) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
+    settings.validate_production_settings()
     configure_logging(settings.LOG_LEVEL)
     db = await connect_db()
     await ensure_indexes(db)

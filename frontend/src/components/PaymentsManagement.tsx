@@ -67,28 +67,24 @@ export function PaymentsManagement() {
     }
   };
 
-  const handleReceiptDownload = async (paymentId: string, receiptNo: string, format: "docx" | "pdf") => {
+  const handleReceiptDownload = async (paymentId: string, receiptNo: string) => {
     setError("");
-    setDownloading(`${paymentId}-${format}`);
+    setDownloading(`${paymentId}-docx`);
     try {
       const res = await api.get<Blob>(`/payments/${paymentId}/receipt/download`, {
-        params: { format },
+        params: { format: "docx" },
         responseType: "blob",
       });
       const url = window.URL.createObjectURL(res.data);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `Receipt_${receiptNo}.${format}`;
+      a.download = `Receipt_${receiptNo}.docx`;
       document.body.appendChild(a);
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
     } catch (err) {
-      if (axios.isAxiosError(err) && err.response?.status === 503) {
-        setError("PDF conversion is unavailable on this server. Use DOCX download instead.");
-      } else {
-        setError(extractError(err, `Failed to download ${format.toUpperCase()} receipt.`));
-      }
+      setError(extractError(err, "Failed to download DOCX receipt."));
     } finally {
       setDownloading(null);
     }
@@ -240,7 +236,7 @@ export function PaymentsManagement() {
                       <button
                         type="button"
                         disabled={downloading === `${p.id}-docx`}
-                        onClick={() => handleReceiptDownload(p.id, p.receipt_number, "docx")}
+                        onClick={() => handleReceiptDownload(p.id, p.receipt_number)}
                         className="inline-flex items-center gap-1 text-xs text-slate-700 hover:text-slate-900"
                       >
                         <Download className="w-3.5 h-3.5" /> Receipt
@@ -616,7 +612,7 @@ function PaymentDetailModal({
 }: {
   detail: PaymentDetail;
   downloading: string | null;
-  onDownload: (paymentId: string, receiptNo: string, format: "docx" | "pdf") => void;
+  onDownload: (paymentId: string, receiptNo: string) => void;
   onClose: () => void;
   onReversed: (msg: string) => void;
 }) {
@@ -740,23 +736,18 @@ function PaymentDetailModal({
           )}
 
           {detail.entry_type === "payment" && (
-            <div className="flex gap-2">
+            <div className="flex flex-col items-end gap-1.5">
               <button
                 type="button"
                 disabled={downloading === `${detail.id}-docx`}
-                onClick={() => onDownload(detail.id, detail.receipt_number, "docx")}
-                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs border border-slate-300 rounded-lg hover:bg-slate-50"
-              >
-                <Download className="w-3.5 h-3.5" /> Receipt DOCX
-              </button>
-              <button
-                type="button"
-                disabled={downloading === `${detail.id}-pdf`}
-                onClick={() => onDownload(detail.id, detail.receipt_number, "pdf")}
+                onClick={() => onDownload(detail.id, detail.receipt_number)}
                 className="inline-flex items-center gap-1 px-3 py-1.5 text-xs bg-slate-900 text-white rounded-lg hover:bg-slate-800"
               >
-                <Download className="w-3.5 h-3.5" /> Receipt PDF
+                <Download className="w-3.5 h-3.5" /> Download DOCX
               </button>
+              <p className="text-[11px] text-slate-500 text-right max-w-xs">
+                Download the DOCX file and export it as PDF using Microsoft Word or LibreOffice on your computer.
+              </p>
             </div>
           )}
         </div>

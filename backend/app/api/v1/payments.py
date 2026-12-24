@@ -6,7 +6,6 @@ from app.core.security import get_current_admin
 from app.db.client import get_db
 from app.db.decimal_utils import round_currency, to_decimal
 from app.schemas.payment import PaymentCreateRequest, PaymentReversalRequest
-from app.services.document_service import PdfConversionUnavailableError
 from app.services.payment_service import (
     IdempotencyConflictError,
     record_payment,
@@ -202,23 +201,16 @@ async def reverse_existing_payment(
 @router.get("/{payment_id}/receipt/download")
 async def download_receipt_document(
     payment_id: str,
-    format: Literal["docx", "pdf"] = Query(default="docx"),
+    format: Literal["docx"] = Query(default="docx"),
 ):
     db = get_db()
     try:
         content, filename = await render_and_store_receipt_document(db, payment_id, fmt=format)
-    except PdfConversionUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
-    media_type = (
-        "application/pdf"
-        if format == "pdf"
-        else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    )
     return Response(
         content=content,
-        media_type=media_type,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

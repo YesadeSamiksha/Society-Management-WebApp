@@ -1,3 +1,4 @@
+import asyncio
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -331,13 +332,14 @@ async def render_and_store_bill_document(
         resident = await db.residents.find_one({"flat_id": flat["_id"], "is_active": True, "is_primary": True})
 
     settings = get_settings()
-    template_path = Path(settings.TEMPLATES_DIR) / "Invoice Bill Format_Final.docx"
+    template_path = settings.resolved_templates_dir / "Invoice Bill Format_Final.docx"
     context = build_bill_merge_context(bill, flat, resident)
-    docx_bytes = render_bill_docx_from_template(template_path, context)
+    docx_bytes = await asyncio.to_thread(render_bill_docx_from_template, template_path, context)
 
     storage = StorageService()
     docx_key = f"bills/{bill['bill_number']}_{bill_id}.docx"
-    storage.put_bytes(
+    await asyncio.to_thread(
+        storage.put_bytes,
         docx_key,
         docx_bytes,
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -345,9 +347,9 @@ async def render_and_store_bill_document(
     update_fields: dict = {"docx_storage_key": docx_key, "updated_at": datetime.now(timezone.utc)}
 
     if fmt == "pdf":
-        pdf_bytes = convert_docx_bytes_to_pdf(docx_bytes)
+        pdf_bytes = await asyncio.to_thread(convert_docx_bytes_to_pdf, docx_bytes)
         pdf_key = f"bills/{bill['bill_number']}_{bill_id}.pdf"
-        storage.put_bytes(pdf_key, pdf_bytes, "application/pdf")
+        await asyncio.to_thread(storage.put_bytes, pdf_key, pdf_bytes, "application/pdf")
         update_fields["pdf_storage_key"] = pdf_key
         await db.bills.update_one({"_id": bill_oid}, {"$set": update_fields})
         await write_audit_log(

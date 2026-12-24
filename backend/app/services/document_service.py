@@ -1,4 +1,5 @@
 import io
+import logging
 import re
 import shutil
 import subprocess
@@ -13,6 +14,8 @@ from lxml import etree
 from app.core.config import get_settings
 from app.db.decimal_utils import round_currency, to_decimal
 
+logger = logging.getLogger(__name__)
+
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W_TAG = f"{{{W_NS}}}"
 _MERGEFIELD_RE = re.compile(r'MERGEFIELD\s+"?([A-Za-z0-9_]+)"?')
@@ -20,6 +23,14 @@ _MERGEFIELD_RE = re.compile(r'MERGEFIELD\s+"?([A-Za-z0-9_]+)"?')
 
 class PdfConversionUnavailableError(RuntimeError):
     """Raised when LibreOffice headless binary is not available on the host."""
+
+
+class PdfConversionError(RuntimeError):
+    """Raised when LibreOffice headless conversion fails, times out, or produces no output."""
+
+
+class DocumentTemplateNotFoundError(FileNotFoundError):
+    """Raised when a required Word document template is missing."""
 
 
 def _populate_mergefields_in_xml(xml_bytes: bytes, context: Dict[str, Any]) -> bytes:
@@ -133,7 +144,7 @@ def render_bill_docx_from_template(template_path: Path, context: Dict[str, Any])
     Preserves all styles, tables, fonts, borders, alignment, and textboxes.
     """
     if not template_path.exists():
-        raise FileNotFoundError(f"Word template not found at {template_path}")
+        raise DocumentTemplateNotFoundError("Bill document template is missing.")
 
     out_buf = io.BytesIO()
     with zipfile.ZipFile(template_path, "r") as zin, zipfile.ZipFile(out_buf, "w", zipfile.ZIP_DEFLATED) as zout:
@@ -202,7 +213,7 @@ def convert_docx_bytes_to_pdf(docx_bytes: bytes) -> bytes:
     settings = get_settings()
     if shutil.which(settings.LIBREOFFICE_BIN) is None and not Path(settings.LIBREOFFICE_BIN).exists():
         raise PdfConversionUnavailableError(
-            f"LibreOffice binary '{settings.LIBREOFFICE_BIN}' is not installed on this host."
+            "PDF conversion is unavailable because LibreOffice is not installed on this host."
         )
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -211,19 +222,44 @@ def convert_docx_bytes_to_pdf(docx_bytes: bytes) -> bytes:
         in_docx.write_bytes(docx_bytes)
         profile_dir = tmp_path / f"lo_{uuid.uuid4().hex}"
 
-        subprocess.run(
-            [
-                settings.LIBREOFFICE_BIN,
-                "--headless",
-                f"-env:UserInstallation=file://{profile_dir.as_posix()}",
-                "--convert-to",
-                "pdf",
-                "--outdir",
-                str(tmp_path),
-                str(in_docx),
-            ],
-            check=True,
-            timeout=60,
-        )
+        try:
+            subprocess.run(
+                [
+                    settings.LIBREOFFICE_BIN,
+                    "--headless",
+                    f"-env:UserInstallation=file://{profile_dir.as_posix()}",
+                    "--convert-to",
+                    "pdf",
+                    "--outdir",
+                    str(tmp_path),
+                    str(in_docx),
+                ],
+                check=True,
+                timeout=60,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            logger.warning("LibreOffice binary missing during PDF conversion.")
+            raise PdfConversionUnavailableError(
+                "PDF conversion is unavailable because LibreOffice is not installed on this host."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            logger.warning("LibreOffice PDF conversion timed out.")
+            raise PdfConversionError("PDF conversion timed out.") from exc
+        except subprocess.CalledProcessError as exc:
+            logger.warning("LibreOffice PDF conversion failed with exit code %s.", exc.returncode)
+            raise PdfConversionError("PDF conversion failed.") from exc
+        except OSError as exc:
+            logger.warning("LibreOffice PDF conversion failed due to OS error.")
+            raise PdfConversionError("PDF conversion failed due to a system error.") from exc
+
         out_pdf = tmp_path / "document.pdf"
-        return out_pdf.read_bytes()
+        if not out_pdf.exists():
+            logger.warning("LibreOffice PDF conversion completed without producing an output file.")
+            raise PdfConversionError("PDF conversion produced no output.")
+        pdf_bytes = out_pdf.read_bytes()
+        if not pdf_bytes:
+            logger.warning("LibreOffice PDF conversion produced an empty output file.")
+            raise PdfConversionError("PDF conversion produced empty output.")
+        return pdf_bytes

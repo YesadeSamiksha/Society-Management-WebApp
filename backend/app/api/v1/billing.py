@@ -19,7 +19,7 @@ from app.services.billing_service import (
     record_bill_distributions,
     render_and_store_bill_document,
 )
-from app.services.document_service import PdfConversionUnavailableError
+from app.services.document_service import DocumentTemplateNotFoundError
 
 router = APIRouter(prefix="/billing", tags=["billing"], dependencies=[Depends(get_current_admin)])
 
@@ -142,24 +142,19 @@ async def bulk_create_bills(payload: BulkBillGenerateRequest):
 @router.get("/bills/{bill_id}/download")
 async def download_bill_document(
     bill_id: str,
-    format: Literal["docx", "pdf"] = Query(default="docx"),
+    format: Literal["docx"] = Query(default="docx"),
 ):
     db = get_db()
     try:
         content, filename = await render_and_store_bill_document(db, bill_id, fmt=format)
-    except PdfConversionUnavailableError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+    except DocumentTemplateNotFoundError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
-    media_type = (
-        "application/pdf"
-        if format == "pdf"
-        else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    )
     return Response(
         content=content,
-        media_type=media_type,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
