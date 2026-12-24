@@ -1,8 +1,10 @@
+import asyncio
 import csv
 import hashlib
 import io
 import re
 import warnings
+import xml.etree.ElementTree as ET
 import zipfile
 from copy import copy
 from datetime import date, datetime, time, timezone
@@ -10,7 +12,9 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from bson import ObjectId
+from lxml import etree as lxml_etree
 import openpyxl
+from openpyxl.utils.exceptions import InvalidFileException
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.database import AsyncDatabase
 
@@ -270,6 +274,84 @@ def _parse_and_validate_row(row_idx: int, vals: List[Any]) -> Tuple[Dict[str, An
     return parsed, errors, warnings_list
 
 
+def _parse_spreadsheet_bytes(
+    ext: str,
+    data: bytes,
+) -> Tuple[List[str], List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+    """Synchronously parse CSV/XLSX/XLSM bytes in a worker thread with safe error mapping."""
+    unsupported_warnings: List[str] = []
+    parsed_rows: List[Dict[str, Any]] = []
+    validation_summary: List[Dict[str, Any]] = []
+    sheets: List[str] = []
+
+    try:
+        if ext == ".csv":
+            sheets = ["CSV"]
+            text = data.decode("utf-8-sig")
+            reader = list(csv.reader(io.StringIO(text)))
+            data_rows = reader[1:] if len(reader) > 1 else []
+            for idx, row_vals in enumerate(data_rows, start=2):
+                if not any(str(v).strip() for v in row_vals if v is not None):
+                    continue
+                p, errs, warns = _parse_and_validate_row(idx, row_vals)
+                parsed_rows.append({"parsed": p, "is_valid": len(errs) == 0, "errors": errs, "warnings": warns})
+                validation_summary.append({
+                    "row_number": idx,
+                    "flat_number": p["flat_number"] or None,
+                    "bill_number": p["bill_number"] or None,
+                    "bill_month": p["bill_month_label"],
+                    "is_valid": len(errs) == 0,
+                    "errors": errs,
+                    "warnings": warns,
+                })
+        else:
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+                try:
+                    sheets = wb.sheetnames
+                    if not sheets:
+                        raise ValueError("Workbook contains no sheets.")
+                    ws = wb["Data"] if "Data" in sheets else wb[sheets[0]]
+                    for idx, row_vals in enumerate(ws.iter_rows(min_row=2, max_col=37, values_only=True), start=2):
+                        vals = list(row_vals)
+                        if not any(v is not None and str(v).strip() != "" for v in vals):
+                            continue
+                        p, errs, warns = _parse_and_validate_row(idx, vals)
+                        parsed_rows.append({"parsed": p, "is_valid": len(errs) == 0, "errors": errs, "warnings": warns})
+                        validation_summary.append({
+                            "row_number": idx,
+                            "flat_number": p["flat_number"] or None,
+                            "bill_number": p["bill_number"] or None,
+                            "bill_month": p["bill_month_label"],
+                            "is_valid": len(errs) == 0,
+                            "errors": errs,
+                            "warnings": warns,
+                        })
+                finally:
+                    wb.close()
+            for w in caught:
+                msg = str(w.message)
+                if msg not in unsupported_warnings:
+                    unsupported_warnings.append(msg)
+    except (
+        zipfile.BadZipFile,
+        InvalidFileException,
+        ET.ParseError,
+        lxml_etree.XMLSyntaxError,
+        UnicodeDecodeError,
+        csv.Error,
+        KeyError,
+        IndexError,
+        OSError,
+    ) as exc:
+        raise ValueError(
+            "Invalid or corrupted spreadsheet file. Please upload a valid .xlsx, .xlsm, or .csv file."
+        ) from exc
+
+    return sheets, parsed_rows, validation_summary, unsupported_warnings
+
+
 async def inspect_and_stage_excel(
     db: AsyncDatabase,
     filename: str,
@@ -288,59 +370,14 @@ async def inspect_and_stage_excel(
     existing_batch = await db.import_batches.find_one({"file_hash": file_hash, "status": "committed"})
     duplicate_file_warning = existing_batch is not None
 
-    unsupported_warnings: List[str] = []
-    parsed_rows: List[Dict[str, Any]] = []
-    validation_summary: List[Dict[str, Any]] = []
-    sheets: List[str] = []
-
-    if ext == ".csv":
-        sheets = ["CSV"]
-        text = data.decode("utf-8-sig")
-        reader = list(csv.reader(io.StringIO(text)))
-        data_rows = reader[1:] if len(reader) > 1 else []
-        for idx, row_vals in enumerate(data_rows, start=2):
-            if not any(str(v).strip() for v in row_vals if v is not None):
-                continue
-            p, errs, warns = _parse_and_validate_row(idx, row_vals)
-            parsed_rows.append({"parsed": p, "is_valid": len(errs) == 0, "errors": errs, "warnings": warns})
-            validation_summary.append({
-                "row_number": idx,
-                "flat_number": p["flat_number"] or None,
-                "bill_number": p["bill_number"] or None,
-                "bill_month": p["bill_month_label"],
-                "is_valid": len(errs) == 0,
-                "errors": errs,
-                "warnings": warns,
-            })
-    else:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
-            sheets = wb.sheetnames
-            ws = wb["Data"] if "Data" in sheets else wb[sheets[0]]
-            for idx, row_vals in enumerate(ws.iter_rows(min_row=2, max_col=37, values_only=True), start=2):
-                vals = list(row_vals)
-                if not any(v is not None and str(v).strip() != "" for v in vals):
-                    continue
-                p, errs, warns = _parse_and_validate_row(idx, vals)
-                parsed_rows.append({"parsed": p, "is_valid": len(errs) == 0, "errors": errs, "warnings": warns})
-                validation_summary.append({
-                    "row_number": idx,
-                    "flat_number": p["flat_number"] or None,
-                    "bill_number": p["bill_number"] or None,
-                    "bill_month": p["bill_month_label"],
-                    "is_valid": len(errs) == 0,
-                    "errors": errs,
-                    "warnings": warns,
-                })
-            wb.close()
-        for w in caught:
-            msg = str(w.message)
-            if msg not in unsupported_warnings:
-                unsupported_warnings.append(msg)
+    sheets, parsed_rows, validation_summary, unsupported_warnings = await asyncio.to_thread(
+        _parse_spreadsheet_bytes, ext, data
+    )
 
     storage = StorageService()
-    storage_key, _ = storage.put_bytes(f"imports/{file_hash}_{Path(filename).name}", data)
+    storage_key, _ = await asyncio.to_thread(
+        storage.put_bytes, f"imports/{file_hash}_{Path(filename).name}", data
+    )
 
     valid_count = sum(1 for r in validation_summary if r["is_valid"])
     error_count = len(validation_summary) - valid_count
@@ -696,7 +733,7 @@ async def export_workbook(
     settings = get_settings()
     template_path = settings.resolved_templates_dir / "Maintaince_Revise12.xlsm"
     if not template_path.exists():
-        raise FileNotFoundError(f"Excel template not found at {template_path}")
+        raise FileNotFoundError("Excel export template is missing.")
 
     bills = await db.bills.find().sort([("period_year", 1), ("period_month", 1), ("bill_number", 1)]).to_list(length=5000)
     flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=2000)}

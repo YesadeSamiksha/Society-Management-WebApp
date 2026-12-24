@@ -87,3 +87,7 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     await db.audit_logs.create_indexes([
         IndexModel([("created_at", ASCENDING), ("action", ASCENDING)]),
     ])
+    await db.login_rate_limits.create_indexes([
+        IndexModel([("key", ASCENDING)], unique=True, name="uniq_login_rate_limit_key"),
+        IndexModel([("expires_at", ASCENDING)], expireAfterSeconds=0, name="ttl_login_rate_limit_expires"),
+    ])

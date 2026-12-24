@@ -25,7 +25,10 @@ class Settings(BaseSettings):
     APP_NAME: str = "Society Maintenance & Billing Management System"
     SECRET_KEY: str = "dev-secret-change-in-production"
     ALGORITHM: str = "HS256"
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = 480
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 120
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 5
+    LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 900
+    TRUST_PROXY_HEADERS: bool = False
 
     MONGODB_URI: str = "mongodb://localhost:27017"
     MONGODB_DB_NAME: str = "society_billing"
@@ -67,6 +70,8 @@ class Settings(BaseSettings):
             invalid.append("SECRET_KEY")
         if not self.ADMIN_PASSWORD.strip() or self.ADMIN_PASSWORD.strip() in _DEFAULT_ADMIN_PASSWORDS:
             invalid.append("ADMIN_PASSWORD")
+        if self.ACCESS_TOKEN_EXPIRE_MINUTES <= 0 or self.ACCESS_TOKEN_EXPIRE_MINUTES > 120:
+            invalid.append("ACCESS_TOKEN_EXPIRE_MINUTES (must be between 1 and 120)")
         if invalid:
             raise RuntimeError(
                 f"Production configuration error: {', '.join(invalid)} must be set to non-default values."

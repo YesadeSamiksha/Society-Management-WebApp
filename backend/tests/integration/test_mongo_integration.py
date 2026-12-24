@@ -272,3 +272,40 @@ async def test_integration_historical_reconciliation_atomic_and_concurrent(mongo
     assert final_bill["balance_reconciled"] is True
     assert isinstance(final_bill["balance_due"], Decimal128)
     assert final_bill["balance_due"].to_decimal() == Decimal("1450.00")
+
+
+async def test_integration_login_rate_limit_atomic_reservation_and_indexes(mongo_test_db):
+    from app.services.rate_limit_service import reserve_login_attempt, reset_login_rate_limit
+
+    db, _, run_tag, tracked = mongo_test_db
+    rl_key = f"login:ip:itest-{run_tag}"
+
+    # Verify indexes exist on login_rate_limits
+    idx_info = await db.login_rate_limits.index_information()
+    assert "uniq_login_rate_limit_key" in idx_info
+    assert "ttl_login_rate_limit_expires" in idx_info
+    assert idx_info["ttl_login_rate_limit_expires"].get("expireAfterSeconds") == 0
+
+    try:
+        # 8 concurrent reservation attempts against real MongoDB Atlas
+        results = await asyncio.gather(*[reserve_login_attempt(db, rl_key) for _ in range(8)])
+        admitted = [r for r in results if r is None]
+        blocked = [r for r in results if r is not None]
+        assert len(admitted) == 5
+        assert len(blocked) == 3
+        assert all(sec >= 1 for sec in blocked)
+
+        # Simulate expired window and verify reset
+        await db.login_rate_limits.update_one(
+            {"key": rl_key},
+            {"$set": {"expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)}},
+        )
+        assert await reserve_login_attempt(db, rl_key) is None
+
+        # Successful login reset clears the counter
+        await reset_login_rate_limit(db, rl_key)
+        assert await db.login_rate_limits.find_one({"key": rl_key}) is None
+    finally:
+        doc = await db.login_rate_limits.find_one({"key": rl_key})
+        if doc:
+            tracked.setdefault("login_rate_limits", []).append(doc["_id"])
