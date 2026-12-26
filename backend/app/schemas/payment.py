@@ -41,6 +41,17 @@ class HistoricalAllocationRequest(BaseModel):
     manual_allocation: ManualAllocationInput
 
 
+class CreditApplicationRequest(BaseModel):
+    idempotency_key: str = Field(..., min_length=8, max_length=128)
+    amount: MoneyDecimal = Field(..., gt=Decimal("0.00"))
+    reason: str = Field(..., min_length=3, max_length=300)
+
+
+class CreditReversalRequest(BaseModel):
+    idempotency_key: str = Field(..., min_length=8, max_length=128)
+    reason: str = Field(..., min_length=3, max_length=300)
+
+
 class PaymentAllocationResponse(BaseModel):
     id: PyObjectId
     payment_id: PyObjectId

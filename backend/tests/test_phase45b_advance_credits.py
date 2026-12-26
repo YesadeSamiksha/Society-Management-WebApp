@@ -1,0 +1,262 @@
+from decimal import Decimal
+import pytest
+from fastapi.testclient import TestClient
+
+from app.core.config import get_settings
+from app.core.security import get_current_admin
+from app.db.decimal_utils import to_decimal
+from app.main import app
+from app.schemas.payment import (
+    CreditApplicationRequest,
+    CreditReversalRequest,
+    HistoricalAllocationRequest,
+    ManualAllocationInput,
+)
+from app.services import credit_service, excel_service, reconciliation_service
+from app.services.excel_service import commit_import_batch, inspect_and_stage_excel
+from tests.test_phase1_financial_integrity import _FakeClient, _FakeCollection
+from tests.test_phase2b_excel import _FakeExcelDB, _build_synthetic_xlsx, _valid_row
+
+
+class _CreditTestDB(_FakeExcelDB):
+    def __init__(self):
+        super().__init__()
+        self.reconciliation_operations = _FakeCollection()
+        self.credit_transactions = _FakeCollection()
+
+
+@pytest.fixture
+def credit_env(monkeypatch, tmp_path):
+    db = _CreditTestDB()
+    client = _FakeClient()
+    monkeypatch.setattr(excel_service, "get_client", lambda: client)
+    monkeypatch.setattr(reconciliation_service, "get_client", lambda: client)
+    monkeypatch.setattr(credit_service, "get_client", lambda: client)
+    monkeypatch.setattr("app.api.v1.reconciliation.get_db", lambda: db)
+    monkeypatch.setenv("LOCAL_STORAGE_DIR", str(tmp_path / "storage"))
+    get_settings.cache_clear()
+    app.dependency_overrides[get_current_admin] = lambda: "admin"
+    yield db
+    app.dependency_overrides.clear()
+    get_settings.cache_clear()
+
+
+async def test_negative_opening_balance_creates_positive_credit_and_preserves_negative_interest_flag(credit_env):
+    db = credit_env
+    # Synthetic Row: Opening=-55, Maint=750, Sinking=123, M Total=818 (-55+873), Interest=-0.55, Grand=762.45 (-55+818-0.55)
+    r_small = _valid_row(
+        flat_no="Z/401",
+        bill_no=2701401,
+        opening=-55,
+        maint=750,
+        sinking=123,
+        m_total=818,
+        interest=-0.55,
+        grand=762.45,
+        paid=0,
+        rcpt=None,
+        pay_dt=None,
+    )
+    # Synthetic Row: Credit greater than current charges: Opening=-1427, charges=1000, M Total=-427, Interest=-14.27, Grand=-1868.27
+    r_large = _valid_row(
+        flat_no="Z/402",
+        bill_no=2701402,
+        opening=-1427,
+        maint=750,
+        sinking=250,
+        m_total=-427,
+        interest=-14.27,
+        grand=-1868.27,
+        paid=0,
+        rcpt=None,
+        pay_dt=None,
+    )
+
+    res = await inspect_and_stage_excel(db, "credits.xlsx", _build_synthetic_xlsx([r_small, r_large]))
+    assert res["valid_rows"] == 2
+    assert res["error_rows"] == 0
+    assert res["estimated_advance_credit_count"] == 2
+    for row in res["rows"]:
+        assert row["record_type"] == "HISTORICAL_ADVANCE_CREDIT"
+        assert any("Negative historical interest" in w for w in row["warnings"])
+
+    comm = await commit_import_batch(db, res["batch_id"])
+    assert comm["bills_created"] == 2
+
+    b_small = db.bills.docs[0]
+    assert to_decimal(b_small["previous_outstanding_principal"]) == Decimal("0.00")
+    assert to_decimal(b_small["opening_credit_balance"]) == Decimal("55.00")
+    assert to_decimal(b_small["remaining_advance_credit"]) == Decimal("55.00")
+    assert to_decimal(b_small["approved_credit_applied"]) == Decimal("0.00")
+    assert to_decimal(b_small["imported_historical_interest"]) == Decimal("0.00")
+    assert to_decimal(b_small["current_charges"]) == Decimal("873.00")
+    assert to_decimal(b_small["balance_due"]) == Decimal("873.00")
+    assert b_small["negative_interest_review_required"] is True
+    assert b_small["legacy_excel_fields"]["source_interest_amount"] == "-0.55"
+
+    b_large = db.bills.docs[1]
+    assert to_decimal(b_large["previous_outstanding_principal"]) == Decimal("0.00")
+    assert to_decimal(b_large["opening_credit_balance"]) == Decimal("1427.00")
+    assert to_decimal(b_large["remaining_advance_credit"]) == Decimal("1427.00")
+    assert to_decimal(b_large["current_charges"]) == Decimal("1000.00")
+    assert to_decimal(b_large["balance_due"]) == Decimal("1000.00")
+
+
+async def test_credit_application_partial_exceed_rejection_and_reversal(credit_env):
+    db = credit_env
+    # Credit (1427) > Current Charges (1000)
+    r_large = _valid_row(
+        flat_no="Z/403",
+        bill_no=2701403,
+        opening=-1427,
+        maint=750,
+        sinking=250,
+        m_total=-427,
+        interest=-14.27,
+        grand=-1868.27,
+        paid=0,
+        rcpt=None,
+        pay_dt=None,
+    )
+    res = await inspect_and_stage_excel(db, "credit_apply.xlsx", _build_synthetic_xlsx([r_large]))
+    await commit_import_batch(db, res["batch_id"])
+    bill = db.bills.docs[0]
+    bill_id = str(bill["_id"])
+
+    # 1. Partial credit application (600 of 1427 credit against 1000 charges)
+    app1 = await credit_service.apply_advance_credit(
+        db,
+        bill_id,
+        CreditApplicationRequest(idempotency_key="cred-app-1", amount=Decimal("600.00"), reason="Partial approval"),
+        actor="admin",
+    )
+    assert app1["applied_amount"] == "600.00"
+    assert app1["remaining_advance_credit"] == "827.00"
+    assert app1["balance_due"] == "400.00"
+
+    # 2. Reject application exceeding remaining eligible charges (trying 500 when only 400 remains due)
+    with pytest.raises(ValueError, match="exceeds eligible outstanding charges"):
+        await credit_service.apply_advance_credit(
+            db,
+            bill_id,
+            CreditApplicationRequest(idempotency_key="cred-app-over-charges", amount=Decimal("500.00"), reason="Too much"),
+        )
+
+    # 3. Apply remaining 400 -> balance_due = 0.00, remaining_advance_credit = 427.00
+    app2 = await credit_service.apply_advance_credit(
+        db,
+        bill_id,
+        CreditApplicationRequest(idempotency_key="cred-app-2", amount=Decimal("400.00"), reason="Settle bill"),
+        actor="admin",
+    )
+    assert app2["balance_due"] == "0.00"
+    assert app2["remaining_advance_credit"] == "427.00"
+    assert app2["status"] == "paid"
+
+    # 4. Reverse first credit application via immutable reversal entry
+    rev = await credit_service.reverse_advance_credit(
+        db,
+        app1["transaction_id"],
+        CreditReversalRequest(idempotency_key="cred-rev-1", reason="Audit correction"),
+        actor="admin",
+    )
+    assert rev["reversed_amount"] == "600.00"
+    assert rev["remaining_advance_credit"] == "1027.00"
+    assert rev["balance_due"] == "600.00"
+    assert len(db.credit_transactions.docs) == 3
+
+    # 5. Reject application exceeding available credit
+    # Re-import a bill with small credit (55) to test exceeding available credit
+    r_small = _valid_row(
+        flat_no="Z/404",
+        bill_no=2701404,
+        opening=-55,
+        maint=750,
+        sinking=123,
+        m_total=818,
+        interest=0,
+        grand=763,
+        paid=0,
+        rcpt=None,
+        pay_dt=None,
+    )
+    res2 = await inspect_and_stage_excel(db, "small_cred.xlsx", _build_synthetic_xlsx([r_small]))
+    await commit_import_batch(db, res2["batch_id"])
+    b_small_id = str(db.bills.docs[1]["_id"])
+    with pytest.raises(ValueError, match="exceeds remaining advance credit"):
+        await credit_service.apply_advance_credit(
+            db,
+            b_small_id,
+            CreditApplicationRequest(idempotency_key="cred-over-avail", amount=Decimal("100.00"), reason="Exceeds"),
+        )
+
+
+async def test_credit_with_historical_payment_and_duplicate_import_safety(credit_env):
+    db = credit_env
+    r_both = _valid_row(
+        flat_no="Z/405",
+        bill_no=2701405,
+        opening=-100,
+        maint=750,
+        sinking=150,
+        m_total=800,
+        interest=0,
+        grand=700,
+        paid=300,
+        rcpt="HIST-405",
+    )
+    xlsx = _build_synthetic_xlsx([r_both])
+    res1 = await inspect_and_stage_excel(db, "hist_cred.xlsx", xlsx)
+    await commit_import_batch(db, res1["batch_id"])
+
+    # Duplicate import with skip must not duplicate bill or credit
+    res2 = await inspect_and_stage_excel(db, "hist_cred_dup.xlsx", xlsx)
+    comm2 = await commit_import_batch(db, res2["batch_id"], on_duplicate="skip")
+    assert comm2["bills_skipped"] == 1
+    assert len(db.bills.docs) == 1
+    assert len(db.payments.docs) == 1
+
+    # Historical payment remains UNALLOCATED_HISTORICAL, flagged as suspected duplicate on re-import
+    pay = db.payments.docs[0]
+    assert pay["allocation_mode"] == "UNALLOCATED_HISTORICAL"
+    assert pay["possible_duplicate"] is True
+    bill = db.bills.docs[0]
+    assert bill["balance_due"] is None
+
+    # Confirm valid after duplicate review, then allocate manually
+    from app.schemas.payment import HistoricalDuplicateResolutionRequest
+    await reconciliation_service.resolve_historical_duplicate(
+        db,
+        str(pay["_id"]),
+        HistoricalDuplicateResolutionRequest(
+            idempotency_key="dup-confirm-405",
+            decision="confirm_valid",
+            reason="Verified single payment",
+        ),
+    )
+
+    await reconciliation_service.allocate_historical_payment(
+        db,
+        str(pay["_id"]),
+        HistoricalAllocationRequest(
+            idempotency_key="recon-405",
+            reason="Manual allocation",
+            manual_allocation=ManualAllocationInput(
+                principal_amount=Decimal("0.00"),
+                interest_amount=Decimal("0.00"),
+                current_charges_amount=Decimal("300.00"),
+            ),
+        ),
+    )
+    assert bill["balance_reconciled"] is True
+    assert to_decimal(bill["balance_due"]) == Decimal("600.00")
+
+
+def test_credit_endpoints_require_auth_and_work_authenticated(credit_env):
+    app.dependency_overrides.clear()
+    tc_unauth = TestClient(app)
+    assert tc_unauth.get("/api/v1/reconciliation/credits").status_code == 401
+
+    app.dependency_overrides[get_current_admin] = lambda: "admin"
+    tc = TestClient(app)
+    assert tc.get("/api/v1/reconciliation/credits").status_code == 200

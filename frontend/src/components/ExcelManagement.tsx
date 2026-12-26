@@ -229,6 +229,14 @@ export function ExcelManagement() {
               </div>
             )}
 
+            {(preview.estimated_advance_credit_count ?? 0) > 0 && (
+              <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 text-xs text-blue-900">
+                <strong>Historical Advance Credits Notice:</strong> {preview.estimated_advance_credit_count} record(s)
+                detected as <code>HISTORICAL_ADVANCE_CREDIT</code>. Credits remain unapplied until explicitly approved
+                by the administrator.
+              </div>
+            )}
+
             {preview.unsupported_extensions_warnings.length > 0 && (
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs text-slate-700 space-y-1">
                 {preview.unsupported_extensions_warnings.map((w, i) => (
@@ -262,6 +270,11 @@ export function ExcelManagement() {
                           <span className="text-emerald-700 font-medium">Valid</span>
                         ) : (
                           <span className="text-red-700 font-medium">Error</span>
+                        )}
+                        {r.record_type === "HISTORICAL_ADVANCE_CREDIT" && (
+                          <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 text-[10px] font-medium">
+                            HISTORICAL_ADVANCE_CREDIT
+                          </span>
                         )}
                       </td>
                       <td className="px-3 py-2 text-red-700">

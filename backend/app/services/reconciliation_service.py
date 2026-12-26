@@ -148,11 +148,12 @@ async def _recompute_bill_reconciliation_state(
 
     is_complete = (unallocated_count == 0) and (pending_dup_count == 0)
     if is_complete:
-        balance_due = round_currency(rem_p + rem_i + rem_c)
+        approved_credit = to_decimal(bill.get("approved_credit_applied", "0.00"))
+        balance_due = max(Decimal("0.00"), round_currency(rem_p + rem_i + rem_c - approved_credit))
         new_status = (
             "paid"
             if balance_due <= Decimal("0.00")
-            else ("partial" if reconciled_paid > Decimal("0.00") else "undistributed")
+            else ("partial" if (reconciled_paid > Decimal("0.00") or approved_credit > Decimal("0.00")) else "undistributed")
         )
         balance_due_bson = to_decimal128(balance_due)
         unallocated_bson = to_decimal128("0.00")

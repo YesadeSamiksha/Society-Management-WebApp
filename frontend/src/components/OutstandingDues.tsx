@@ -4,14 +4,16 @@ import { Search, RefreshCw, AlertTriangle } from "lucide-react";
 import { api } from "../api/client";
 import { formatINR, formatPaise, parsePaise } from "../lib/format";
 import type {
+  AdvanceCreditBill,
   BillItem,
+  CreditTransactionItem,
   DashboardSummary,
   InterestLedgerEntry,
   PendingReconciliationBill,
   PendingReconciliationPayment,
 } from "../types/api";
 
-type SubTab = "dues" | "ledger" | "reconciliation";
+type SubTab = "dues" | "ledger" | "reconciliation" | "credits";
 
 function extractError(err: unknown, fallback: string): string {
   if (axios.isAxiosError(err)) {
@@ -27,8 +29,11 @@ export function OutstandingDues() {
   const [bills, setBills] = useState<BillItem[]>([]);
   const [ledger, setLedger] = useState<InterestLedgerEntry[]>([]);
   const [pendingRecon, setPendingRecon] = useState<PendingReconciliationBill[]>([]);
+  const [advanceCredits, setAdvanceCredits] = useState<AdvanceCreditBill[]>([]);
   const [allocTarget, setAllocTarget] = useState<{ bill: PendingReconciliationBill; pay: PendingReconciliationPayment } | null>(null);
   const [dupTarget, setDupTarget] = useState<PendingReconciliationPayment | null>(null);
+  const [applyCreditTarget, setApplyCreditTarget] = useState<AdvanceCreditBill | null>(null);
+  const [reverseCreditTarget, setReverseCreditTarget] = useState<CreditTransactionItem | null>(null);
   const [success, setSuccess] = useState("");
   const [search, setSearch] = useState("");
   const [monthFilter, setMonthFilter] = useState("");
@@ -50,16 +55,18 @@ export function OutstandingDues() {
           params.period_month = Number(m);
         }
       }
-      const [sumRes, billsRes, ledgerRes, reconRes] = await Promise.all([
+      const [sumRes, billsRes, ledgerRes, reconRes, creditRes] = await Promise.all([
         api.get<DashboardSummary>("/summaries/overview"),
         api.get<BillItem[]>("/billing/bills", { params }),
         api.get<InterestLedgerEntry[]>("/billing/interest/ledger"),
         api.get<PendingReconciliationBill[]>("/reconciliation/pending"),
+        api.get<AdvanceCreditBill[]>("/reconciliation/credits"),
       ]);
       setSummary(sumRes.data);
       setBills(billsRes.data);
       setLedger(ledgerRes.data);
       setPendingRecon(reconRes.data);
+      setAdvanceCredits(creditRes.data);
     } catch (err) {
       setError(extractError(err, "Failed to load outstanding dues and interest ledger."));
     } finally {
@@ -112,6 +119,15 @@ export function OutstandingDues() {
             }`}
           >
             Historical Reconciliation ({pendingRecon.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubTab("credits")}
+            className={`px-3.5 py-1.5 text-sm font-medium rounded-md ${
+              subTab === "credits" ? "bg-slate-900 text-white" : "text-slate-600 hover:text-slate-900"
+            }`}
+          >
+            Advance Credits ({advanceCredits.length})
           </button>
         </div>
 
@@ -406,6 +422,115 @@ export function OutstandingDues() {
         </div>
       )}
 
+      {subTab === "credits" && (
+        <div className="space-y-4">
+          <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 text-xs text-blue-900">
+            <strong>Historical Advance Credit Workflow:</strong> Opening credits from verified historical records are
+            kept separate from outstanding principal and are never auto-applied. Review source Excel values and approve
+            credit applications explicitly.
+          </div>
+
+          {advanceCredits.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-6 text-center text-sm text-slate-500">
+              No historical advance credit records found.
+            </div>
+          ) : (
+            advanceCredits.map((c) => (
+              <div key={c.bill_id} className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900">
+                      {c.flat_number} — Bill #{c.bill_number} ({c.bill_month_label})
+                    </div>
+                    <div className="text-xs text-slate-500">
+                      Opening Credit: <strong>{formatINR(c.opening_credit_balance)}</strong> | Approved Applied:{" "}
+                      {formatINR(c.approved_credit_applied)} | Remaining Credit:{" "}
+                      <strong>{formatINR(c.remaining_advance_credit)}</strong> | Eligible Charges:{" "}
+                      {formatINR(c.eligible_outstanding_charges)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">
+                      Source Excel — Opening: {c.source_opening_balance ?? "0.00"} | M Total:{" "}
+                      {c.source_m_total ?? "0.00"} | Interest: {c.source_interest_amount ?? "0.00"} | Grand Total:{" "}
+                      {c.source_grand_total ?? "0.00"}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {c.negative_interest_review_required && (
+                      <span className="px-2 py-0.5 text-xs font-medium rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                        Negative Source Interest (Excluded)
+                      </span>
+                    )}
+                    {Number(c.remaining_advance_credit) > 0 && Number(c.eligible_outstanding_charges) > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setApplyCreditTarget(c)}
+                        className="px-3 py-1.5 text-xs rounded-lg bg-slate-900 text-white font-medium hover:bg-slate-800"
+                      >
+                        Approve &amp; Apply Credit
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {c.transactions.length > 0 && (
+                  <div className="space-y-1.5 border-t pt-2">
+                    {c.transactions.map((tx) => (
+                      <div
+                        key={tx.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
+                      >
+                        <div>
+                          <span className="font-semibold uppercase">{tx.entry_type}</span> •{" "}
+                          <strong>{formatINR(tx.amount)}</strong> • {tx.reason} • by {tx.approved_by}
+                          {tx.is_reversed && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px]">
+                              Reversed
+                            </span>
+                          )}
+                        </div>
+                        {tx.entry_type === "application" && !tx.is_reversed && (
+                          <button
+                            type="button"
+                            onClick={() => setReverseCreditTarget(tx)}
+                            className="px-2.5 py-1 rounded border border-red-300 text-red-700 hover:bg-red-50 font-medium"
+                          >
+                            Reverse
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {applyCreditTarget && (
+        <CreditApplyModal
+          bill={applyCreditTarget}
+          onClose={() => setApplyCreditTarget(null)}
+          onDone={(msg) => {
+            setApplyCreditTarget(null);
+            setSuccess(msg);
+            loadData();
+          }}
+        />
+      )}
+
+      {reverseCreditTarget && (
+        <CreditReverseModal
+          tx={reverseCreditTarget}
+          onClose={() => setReverseCreditTarget(null)}
+          onDone={(msg) => {
+            setReverseCreditTarget(null);
+            setSuccess(msg);
+            loadData();
+          }}
+        />
+      )}
+
       {allocTarget && (
         <HistoricalAllocateModal
           bill={allocTarget.bill}
@@ -634,6 +759,179 @@ function SummaryTile({ label, value }: { label: string; value: string }) {
     <div className="bg-white rounded-xl border border-slate-200 p-4">
       <div className="text-xs text-slate-500">{label}</div>
       <div className="text-xl font-semibold text-slate-900 mt-1">{value}</div>
+    </div>
+  );
+}
+
+function CreditApplyModal({
+  bill,
+  onClose,
+  onDone,
+}: {
+  bill: AdvanceCreditBill;
+  onClose: () => void;
+  onDone: (msg: string) => void;
+}) {
+  const maxAllowed = Math.min(Number(bill.remaining_advance_credit), Number(bill.eligible_outstanding_charges));
+  const [amount, setAmount] = useState(maxAllowed > 0 ? maxAllowed.toFixed(2) : "");
+  const [reason, setReason] = useState("Approved historical advance credit application");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setSubmitting(true);
+    try {
+      const idempotencyKey = `credit-apply-${bill.bill_id}-${Date.now()}`;
+      await api.post(`/reconciliation/credits/${bill.bill_id}/apply`, {
+        idempotency_key: idempotencyKey,
+        amount,
+        reason,
+      });
+      onDone(`Applied advance credit of ${formatINR(amount)} to Bill #${bill.bill_number}.`);
+    } catch (err) {
+      setError(extractError(err, "Failed to apply advance credit."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
+      <div className="bg-white rounded-xl border border-slate-200 shadow-lg max-w-md w-full p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-semibold text-slate-900">Approve &amp; Apply Advance Credit</h3>
+          <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-700 text-sm">
+            Close
+          </button>
+        </div>
+        <div className="text-xs text-slate-600 space-y-1">
+          <div>
+            {bill.flat_number} — Bill #{bill.bill_number}
+          </div>
+          <div>
+            Remaining Credit: <strong>{formatINR(bill.remaining_advance_credit)}</strong> | Eligible Charges:{" "}
+            <strong>{formatINR(bill.eligible_outstanding_charges)}</strong>
+          </div>
+        </div>
+        {error && (
+          <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</div>
+        )}
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Amount to Apply (Rs.)</label>
+            <input
+              type="number"
+              step="0.01"
+              min="0.01"
+              required
+              value={amount}
+              onChange={(e) => setAmount(e.target.value)}
+              className="w-full border border-slate-300 rounded-lg px-3 py-1.5 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Approval Reason</label>
+            <input
+              type="text"
+              required
+              minLength={3}
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              className="w-full border border-slate-300 rounded-lg px-3 py-1.5 text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={onClose} className="px-3 py-1.5 text-sm border border-slate-300 rounded-lg">
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="px-4 py-1.5 text-sm rounded-lg bg-slate-900 text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              {submitting ? "Applying..." : "Approve & Apply"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function CreditReverseModal({
+  tx,
+  onClose,
+  onDone,
+}: {
+  tx: CreditTransactionItem;
+  onClose: () => void;
+  onDone: (msg: string) => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setSubmitting(true);
+    try {
+      await api.post(`/reconciliation/credits/transactions/${tx.id}/reverse`, {
+        idempotency_key: `credit-rev-${tx.id}-${Date.now()}`,
+        reason,
+      });
+      onDone(`Reversed credit application of ${formatINR(tx.amount)}.`);
+    } catch (err) {
+      setError(extractError(err, "Failed to reverse credit application."));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/40 p-4">
+      <div className="bg-white rounded-xl border border-slate-200 shadow-lg max-w-md w-full p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <h3 className="text-base font-semibold text-slate-900">Reverse Credit Application</h3>
+          <button type="button" onClick={onClose} className="text-slate-400 hover:text-slate-700 text-sm">
+            Close
+          </button>
+        </div>
+        <div className="text-xs text-slate-600">
+          Reversing <strong>{formatINR(tx.amount)}</strong> creates an immutable reversal entry and restores the
+          remaining advance credit.
+        </div>
+        {error && (
+          <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">{error}</div>
+        )}
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Reversal Reason</label>
+            <input
+              type="text"
+              required
+              minLength={3}
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              className="w-full border border-slate-300 rounded-lg px-3 py-1.5 text-sm"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button type="button" onClick={onClose} className="px-3 py-1.5 text-sm border border-slate-300 rounded-lg">
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="px-4 py-1.5 text-sm rounded-lg bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
+            >
+              {submitting ? "Reversing..." : "Confirm Reversal"}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }

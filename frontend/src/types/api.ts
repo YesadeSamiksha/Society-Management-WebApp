@@ -182,6 +182,8 @@ export interface ExcelRowValidationResult {
   bill_number: string | null;
   bill_month: string | null;
   is_valid: boolean;
+  record_type?: string;
+  opening_credit_balance?: string;
   errors: string[];
   warnings: string[];
 }
@@ -199,6 +201,7 @@ export interface ExcelInspectResponse {
   estimated_residents_count: number;
   estimated_bills_count: number;
   estimated_historical_payments_count: number;
+  estimated_advance_credit_count?: number;
   duplicate_file_warning: boolean;
   unsupported_extensions_warnings: string[];
   rows: ExcelRowValidationResult[];
@@ -247,4 +250,41 @@ export interface PendingReconciliationBill {
   balance_reconciled: boolean;
   status: string;
   payments: PendingReconciliationPayment[];
+}
+
+export interface CreditTransactionItem {
+  id: string;
+  entry_type: "application" | "reversal";
+  amount: string;
+  reason: string;
+  approved_by: string;
+  created_at: string;
+  is_reversed: boolean;
+  reverses_transaction_id: string | null;
+}
+
+export interface AdvanceCreditBill {
+  bill_id: string;
+  bill_number: string;
+  bill_month_label: string;
+  flat_id: string;
+  flat_number: string;
+  resident_name: string;
+  record_type: string;
+  previous_outstanding_principal: string;
+  current_charges: string;
+  imported_historical_interest: string;
+  opening_credit_balance: string;
+  approved_credit_applied: string;
+  remaining_advance_credit: string;
+  eligible_outstanding_charges: string;
+  balance_due: string | null;
+  balance_reconciled: boolean;
+  status: string;
+  negative_interest_review_required: boolean;
+  source_opening_balance: string | null;
+  source_interest_amount: string | null;
+  source_m_total: string | null;
+  source_grand_total: string | null;
+  transactions: CreditTransactionItem[];
 }

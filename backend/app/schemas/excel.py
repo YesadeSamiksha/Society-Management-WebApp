@@ -8,6 +8,8 @@ class ExcelRowValidationResult(BaseModel):
     bill_number: Optional[str] = None
     bill_month: Optional[str] = None
     is_valid: bool
+    record_type: str = "STANDARD"
+    opening_credit_balance: str = "0.00"
     errors: List[str] = []
     warnings: List[str] = []
 
@@ -25,6 +27,7 @@ class ExcelInspectResponse(BaseModel):
     estimated_residents_count: int = 0
     estimated_bills_count: int = 0
     estimated_historical_payments_count: int = 0
+    estimated_advance_credit_count: int = 0
     duplicate_file_warning: bool = False
     unsupported_extensions_warnings: List[str] = []
     rows: List[ExcelRowValidationResult]

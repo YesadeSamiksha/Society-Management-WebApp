@@ -95,3 +95,14 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
         IndexModel([("jti", ASCENDING)], unique=True, name="uniq_revoked_jti"),
         IndexModel([("expires_at", ASCENDING)], expireAfterSeconds=0, name="ttl_revoked_expires"),
     ])
+    await db.credit_transactions.create_indexes([
+        IndexModel([("bill_id", ASCENDING), ("created_at", ASCENDING)]),
+        IndexModel([("flat_id", ASCENDING), ("created_at", ASCENDING)]),
+        IndexModel([("idempotency_key", ASCENDING)], unique=True, name="uniq_credit_tx_idempotency_key"),
+        IndexModel(
+            [("reverses_transaction_id", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"entry_type": "reversal"},
+            name="uniq_credit_reversal_target",
+        ),
+    ])

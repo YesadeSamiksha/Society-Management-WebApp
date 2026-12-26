@@ -96,7 +96,12 @@ def normalize_flat_number(val: Any) -> str:
     return re.sub(r"\s+", " ", str(val).strip()).upper()
 
 
-def _parse_decimal(val: Any, field_label: str, allow_blank: bool = True) -> Tuple[Optional[Decimal], Optional[str]]:
+def _parse_decimal(
+    val: Any,
+    field_label: str,
+    allow_blank: bool = True,
+    allow_negative: bool = False,
+) -> Tuple[Optional[Decimal], Optional[str]]:
     if val is None or (isinstance(val, str) and val.strip() == ""):
         return (Decimal("0.00"), None) if allow_blank else (None, f"{field_label} is required")
     if isinstance(val, bool):
@@ -105,7 +110,7 @@ def _parse_decimal(val: Any, field_label: str, allow_blank: bool = True) -> Tupl
         dec = Decimal(str(val).strip())
     except (InvalidOperation, ValueError):
         return None, f"{field_label} is not a valid number"
-    if dec < Decimal("0"):
+    if not allow_negative and dec < Decimal("0"):
         return None, f"{field_label} cannot be negative"
     return dec, None
 
@@ -184,25 +189,37 @@ def _parse_and_validate_row(row_idx: int, vals: List[Any]) -> Tuple[Dict[str, An
     if ua_err:
         errors.append(ua_err)
 
-    opening_bal, ob_err = _parse_decimal(cell(COL_OPENING_BALANCE), "Opening Balance", allow_blank=True)
+    opening_bal, ob_err = _parse_decimal(
+        cell(COL_OPENING_BALANCE),
+        "Opening Balance",
+        allow_blank=True,
+        allow_negative=True,
+    )
     if ob_err:
         errors.append(ob_err)
 
+    is_advance_credit = opening_bal is not None and opening_bal < Decimal("0.00")
+
     line_items = []
     charges_sum = Decimal("0.00")
+    has_charge_error = False
     for col_idx, code, desc in CHARGE_COLS:
-        amt, c_err = _parse_decimal(cell(col_idx), desc, allow_blank=True)
+        amt, c_err = _parse_decimal(cell(col_idx), desc, allow_blank=True, allow_negative=False)
         if c_err:
             errors.append(c_err)
+            has_charge_error = True
         elif amt is not None and amt > Decimal("0.00"):
             line_items.append({"code": code, "description": desc, "amount": amt})
             charges_sum += amt
 
-    m_total, mt_err = _parse_decimal(cell(COL_M_TOTAL), "M Total", allow_blank=False)
+    m_total, mt_err = _parse_decimal(
+        cell(COL_M_TOTAL),
+        "M Total",
+        allow_blank=False,
+        allow_negative=is_advance_credit,
+    )
     if mt_err:
         errors.append(mt_err)
-    elif m_total is not None and round_currency(charges_sum) != round_currency(m_total):
-        errors.append(f"M Total ({m_total}) does not match sum of charge heads ({round_currency(charges_sum)})")
 
     annual_rate, ar_err = _parse_decimal(cell(COL_ANNUAL_INTEREST), "Annual Interest", allow_blank=True)
     if ar_err:
@@ -210,17 +227,104 @@ def _parse_and_validate_row(row_idx: int, vals: List[Any]) -> Tuple[Dict[str, An
     elif cell(COL_ANNUAL_INTEREST) is not None and annual_rate != Decimal("0.12"):
         warnings_list.append(f"Annual Interest rate in sheet ({annual_rate}) differs from configured 0.12")
 
-    interest_amt, ia_err = _parse_decimal(cell(COL_INTEREST_AMOUNT), "Interest amount", allow_blank=True)
+    interest_amt, ia_err = _parse_decimal(
+        cell(COL_INTEREST_AMOUNT),
+        "Interest amount",
+        allow_blank=True,
+        allow_negative=is_advance_credit,
+    )
     if ia_err:
         errors.append(ia_err)
 
-    grand_total, gt_err = _parse_decimal(cell(COL_GRAND_TOTAL), "Grand Total", allow_blank=False)
+    grand_total, gt_err = _parse_decimal(
+        cell(COL_GRAND_TOTAL),
+        "Grand Total",
+        allow_blank=False,
+        allow_negative=is_advance_credit,
+    )
     if gt_err:
         errors.append(gt_err)
-    elif opening_bal is not None and m_total is not None and interest_amt is not None and grand_total is not None:
-        expected_gt = round_currency(opening_bal + m_total + interest_amt)
-        if round_currency(grand_total) != expected_gt:
-            errors.append(f"Grand Total ({grand_total}) does not equal Opening Balance + M Total + Interest ({expected_gt})")
+
+    charges_r = round_currency(charges_sum)
+    opening_raw_r = round_currency(opening_bal) if opening_bal is not None else None
+    m_total_r = round_currency(m_total) if m_total is not None else None
+    interest_raw_r = round_currency(interest_amt) if interest_amt is not None else None
+    grand_r = round_currency(grand_total) if grand_total is not None else None
+
+    accounting_convention = "standard"
+    record_type = "STANDARD"
+    opening_credit_balance = Decimal("0.00")
+    normalized_opening_principal = (
+        opening_raw_r if (opening_raw_r is not None and opening_raw_r > Decimal("0.00")) else Decimal("0.00")
+    )
+    negative_interest_flagged = False
+    valid_interest_r = (
+        interest_raw_r if (interest_raw_r is not None and interest_raw_r >= Decimal("0.00")) else Decimal("0.00")
+    )
+
+    if is_advance_credit and opening_raw_r is not None:
+        record_type = "HISTORICAL_ADVANCE_CREDIT"
+        opening_credit_balance = abs(opening_raw_r)
+        warnings_list.append("Historical advance/credit opening balance detected (HISTORICAL_ADVANCE_CREDIT).")
+        if interest_raw_r is not None and interest_raw_r < Decimal("0.00"):
+            negative_interest_flagged = True
+            warnings_list.append(
+                "Negative historical interest value detected in source workbook; excluded from payable interest and flagged for administrator review."
+            )
+
+    if not has_charge_error and m_total_r is not None and opening_raw_r is not None:
+        if is_advance_credit:
+            expected_leg_m = round_currency(opening_raw_r + charges_r)
+            if m_total_r == charges_r or m_total_r == expected_leg_m:
+                if m_total_r == expected_leg_m:
+                    accounting_convention = "legacy_advance_credit"
+                    warnings_list.append(
+                        "Legacy accounting convention detected: M Total includes Opening Balance."
+                    )
+                else:
+                    accounting_convention = "standard_advance_credit"
+                if interest_raw_r is not None and grand_r is not None:
+                    expected_gt = round_currency(opening_raw_r + m_total_r + interest_raw_r)
+                    if grand_r != expected_gt:
+                        errors.append(
+                            f"Grand Total ({grand_total}) does not equal Opening Balance + M Total + Interest ({expected_gt})"
+                        )
+            else:
+                errors.append(f"M Total ({m_total}) does not match sum of charge heads ({charges_r})")
+                if interest_raw_r is not None and grand_r is not None:
+                    expected_gt = round_currency(opening_raw_r + m_total_r + interest_raw_r)
+                    if grand_r != expected_gt:
+                        errors.append(
+                            f"Grand Total ({grand_total}) does not equal Opening Balance + M Total + Interest ({expected_gt})"
+                        )
+        elif m_total_r == charges_r:
+            if interest_raw_r is not None and grand_r is not None:
+                expected_gt = round_currency(opening_raw_r + m_total_r + interest_raw_r)
+                if grand_r != expected_gt:
+                    errors.append(
+                        f"Grand Total ({grand_total}) does not equal Opening Balance + M Total + Interest ({expected_gt})"
+                    )
+        elif opening_raw_r > Decimal("0.00") and m_total_r == round_currency(opening_raw_r + charges_r):
+            if interest_raw_r is not None and grand_r is not None:
+                expected_legacy_gt = round_currency(opening_raw_r + m_total_r + interest_raw_r)
+                if grand_r != expected_legacy_gt:
+                    errors.append(
+                        f"Grand Total ({grand_total}) does not equal Opening Balance + M Total + Interest ({expected_legacy_gt})"
+                    )
+                else:
+                    accounting_convention = "legacy"
+                    record_type = "LEGACY_OPENING_IN_MTOTAL"
+                    warnings_list.append(
+                        "Legacy accounting convention detected: M Total includes Opening Balance."
+                    )
+        else:
+            errors.append(f"M Total ({m_total}) does not match sum of charge heads ({charges_r})")
+            if interest_raw_r is not None and grand_r is not None:
+                expected_gt = round_currency(opening_raw_r + m_total_r + interest_raw_r)
+                if grand_r != expected_gt:
+                    errors.append(
+                        f"Grand Total ({grand_total}) does not equal Opening Balance + M Total + Interest ({expected_gt})"
+                    )
 
     paid_amt, pa_err = _parse_decimal(cell(COL_PAID_AMOUNT), "Paid Amount", allow_blank=True)
     if pa_err:
@@ -249,11 +353,19 @@ def _parse_and_validate_row(row_idx: int, vals: List[Any]) -> Tuple[Dict[str, An
         "bill_month_label": month_label,
         "bill_number": bill_no,
         "bill_date": bill_dt,
-        "opening_balance": opening_bal or Decimal("0.00"),
+        "opening_balance": normalized_opening_principal,
+        "opening_credit_balance": opening_credit_balance,
         "line_items": line_items,
-        "m_total": m_total or Decimal("0.00"),
-        "interest_amount": interest_amt or Decimal("0.00"),
-        "grand_total": grand_total or Decimal("0.00"),
+        "current_charges": charges_r,
+        "m_total": m_total_r or Decimal("0.00"),
+        "interest_amount": valid_interest_r,
+        "normalized_total_payable": round_currency(
+            normalized_opening_principal + charges_r + valid_interest_r
+        ),
+        "grand_total": grand_r or Decimal("0.00"),
+        "accounting_convention": accounting_convention,
+        "record_type": record_type,
+        "negative_interest_review_required": negative_interest_flagged,
         "amount_in_words": str(cell(COL_AMOUNT_WORDS)).strip() if cell(COL_AMOUNT_WORDS) is not None else "",
         "paid_amount": paid_amt or Decimal("0.00"),
         "payment_date": pay_dt,
@@ -262,6 +374,13 @@ def _parse_and_validate_row(row_idx: int, vals: List[Any]) -> Tuple[Dict[str, An
         "reference_number": str(cell(COL_CHEQUE_REF)).strip() if cell(COL_CHEQUE_REF) is not None else None,
         "remarks": str(cell(COL_REMARKS)).strip() if cell(COL_REMARKS) is not None else None,
         "legacy_fields": {
+            "accounting_convention": accounting_convention,
+            "record_type": record_type,
+            "source_opening_balance": str(opening_raw_r or Decimal("0.00")),
+            "source_m_total": str(m_total_r or Decimal("0.00")),
+            "source_interest_amount": str(interest_raw_r or Decimal("0.00")),
+            "source_grand_total": str(grand_r or Decimal("0.00")),
+            "negative_interest_flagged": negative_interest_flagged,
             "Y_payment_duration": cell(COL_LEGACY_Y),
             "Z_delays_date": cell(COL_LEGACY_Z),
             "AB_payable_interest": cell(COL_LEGACY_AB),
@@ -272,6 +391,20 @@ def _parse_and_validate_row(row_idx: int, vals: List[Any]) -> Tuple[Dict[str, An
         },
     }
     return parsed, errors, warnings_list
+
+
+def _build_validation_entry(idx: int, p: Dict[str, Any], errs: List[str], warns: List[str]) -> Dict[str, Any]:
+    return {
+        "row_number": idx,
+        "flat_number": p["flat_number"] or None,
+        "bill_number": p["bill_number"] or None,
+        "bill_month": p["bill_month_label"],
+        "is_valid": len(errs) == 0,
+        "record_type": p["record_type"],
+        "opening_credit_balance": str(p["opening_credit_balance"]),
+        "errors": errs,
+        "warnings": warns,
+    }
 
 
 def _parse_spreadsheet_bytes(
@@ -295,15 +428,7 @@ def _parse_spreadsheet_bytes(
                     continue
                 p, errs, warns = _parse_and_validate_row(idx, row_vals)
                 parsed_rows.append({"parsed": p, "is_valid": len(errs) == 0, "errors": errs, "warnings": warns})
-                validation_summary.append({
-                    "row_number": idx,
-                    "flat_number": p["flat_number"] or None,
-                    "bill_number": p["bill_number"] or None,
-                    "bill_month": p["bill_month_label"],
-                    "is_valid": len(errs) == 0,
-                    "errors": errs,
-                    "warnings": warns,
-                })
+                validation_summary.append(_build_validation_entry(idx, p, errs, warns))
         else:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
@@ -319,19 +444,16 @@ def _parse_spreadsheet_bytes(
                             continue
                         p, errs, warns = _parse_and_validate_row(idx, vals)
                         parsed_rows.append({"parsed": p, "is_valid": len(errs) == 0, "errors": errs, "warnings": warns})
-                        validation_summary.append({
-                            "row_number": idx,
-                            "flat_number": p["flat_number"] or None,
-                            "bill_number": p["bill_number"] or None,
-                            "bill_month": p["bill_month_label"],
-                            "is_valid": len(errs) == 0,
-                            "errors": errs,
-                            "warnings": warns,
-                        })
+                        validation_summary.append(_build_validation_entry(idx, p, errs, warns))
                 finally:
                     wb.close()
             for w in caught:
                 msg = str(w.message)
+                if "Data Validation extension is not supported" in msg:
+                    msg = (
+                        "Excel data-validation extension detected. "
+                        "It is ignored during read-only inspection and preserved during XLSM export."
+                    )
                 if msg not in unsupported_warnings:
                     unsupported_warnings.append(msg)
     except (
@@ -386,6 +508,7 @@ async def inspect_and_stage_excel(
     est_residents = len({p["flat_number"] for p in valid_parsed if p.get("resident_name")})
     est_bills = len(valid_parsed)
     est_hist_payments = sum(1 for p in valid_parsed if p["paid_amount"] > Decimal("0.00"))
+    est_advance_credits = sum(1 for p in valid_parsed if p.get("opening_credit_balance", Decimal("0.00")) > Decimal("0.00"))
 
     batch_doc = {
         "filename": Path(filename).name,
@@ -425,6 +548,7 @@ async def inspect_and_stage_excel(
         "estimated_residents_count": est_residents,
         "estimated_bills_count": est_bills,
         "estimated_historical_payments_count": est_hist_payments,
+        "estimated_advance_credit_count": est_advance_credits,
         "duplicate_file_warning": duplicate_file_warning,
         "unsupported_extensions_warnings": unsupported_warnings,
         "rows": validation_summary,
@@ -437,8 +561,11 @@ def _serialize_staged_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         p = dict(item["parsed"])
         p["unit_area_sqft"] = to_decimal128(p["unit_area_sqft"])
         p["opening_balance"] = to_decimal128(p["opening_balance"])
+        p["opening_credit_balance"] = to_decimal128(p["opening_credit_balance"])
+        p["current_charges"] = to_decimal128(p["current_charges"])
         p["m_total"] = to_decimal128(p["m_total"])
         p["interest_amount"] = to_decimal128(p["interest_amount"])
+        p["normalized_total_payable"] = to_decimal128(p["normalized_total_payable"])
         p["grand_total"] = to_decimal128(p["grand_total"])
         p["paid_amount"] = to_decimal128(p["paid_amount"])
         p["bill_date"] = _to_utc_dt(p["bill_date"]) if p["bill_date"] else None
@@ -563,12 +690,30 @@ async def commit_import_batch(
                 bill_oid = existing_bill["_id"]
             else:
                 paid_amt = to_decimal(p["paid_amount"])
-                grand_total = to_decimal(p["grand_total"])
+                normalized_current = p.get("current_charges")
+                if normalized_current is None:
+                    normalized_current = to_decimal128(
+                        sum((to_decimal(li["amount"]) for li in p["line_items"]), Decimal("0.00"))
+                    )
+                if p.get("normalized_total_payable") is not None:
+                    normalized_payable = to_decimal(p["normalized_total_payable"])
+                else:
+                    normalized_payable = round_currency(
+                        to_decimal(p["opening_balance"])
+                        + to_decimal(normalized_current)
+                        + to_decimal(p["interest_amount"])
+                    )
                 has_unallocated_payment = paid_amt > Decimal("0.00")
 
                 # Balance due is reconciled only when no unallocated historical payment exists
-                balance_due = None if has_unallocated_payment else grand_total
+                balance_due = None if has_unallocated_payment else normalized_payable
                 bill_status = "unreconciled_historical" if has_unallocated_payment else "undistributed"
+                is_legacy_conv = p.get("accounting_convention") == "legacy"
+                words_val = (
+                    amount_in_words(normalized_payable)
+                    if is_legacy_conv
+                    else (p["amount_in_words"] or amount_in_words(normalized_payable))
+                )
 
                 b_res = await db.bills.insert_one(
                     {
@@ -581,11 +726,11 @@ async def commit_import_batch(
                         "bill_date": p["bill_date"],
                         "line_items": p["line_items"],
                         "previous_outstanding_principal": p["opening_balance"],
-                        "current_charges": p["m_total"],
+                        "current_charges": normalized_current,
                         "imported_historical_interest": p["interest_amount"],
                         "accumulated_interest": p["interest_amount"],
                         "total_accrued_interest": to_decimal128("0.00"),
-                        "total_payable": p["grand_total"],
+                        "total_payable": to_decimal128(normalized_payable),
                         "paid_principal": to_decimal128("0.00"),
                         "paid_interest": to_decimal128("0.00"),
                         "paid_current_charges": to_decimal128("0.00"),
@@ -599,8 +744,13 @@ async def commit_import_batch(
                         "interest_accrual_start_date": None,
                         "last_interest_accrued_through_date": None,
                         "status": bill_status,
-                        "original_amount_in_words": p["amount_in_words"] or amount_in_words(grand_total),
-                        "amount_in_words": p["amount_in_words"] or amount_in_words(grand_total),
+                        "original_amount_in_words": words_val,
+                        "amount_in_words": words_val,
+                        "opening_credit_balance": p.get("opening_credit_balance", to_decimal128("0.00")),
+                        "approved_credit_applied": to_decimal128("0.00"),
+                        "remaining_advance_credit": p.get("opening_credit_balance", to_decimal128("0.00")),
+                        "negative_interest_review_required": bool(p.get("negative_interest_review_required", False)),
+                        "record_type": p.get("record_type", "STANDARD"),
                         "legacy_excel_fields": p.get("legacy_fields", {}),
                         "sr_no": p.get("sr_no"),
                         "import_batch_id": batch_oid,
@@ -857,18 +1007,25 @@ async def export_workbook(
 
     out_bytes = out_buf.getvalue()
 
-    # Restore any <definedNames> (such as _xlnm._FilterDatabase) dropped by OpenPyXL on load
+    # Restore any <definedNames> (such as _xlnm._FilterDatabase) and <extLst> (x14:dataValidations)
+    # dropped by OpenPyXL on load
     from lxml import etree as _et
     _SS_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     with zipfile.ZipFile(io.BytesIO(tpl_bytes), "r") as z_src:
         src_wb_root = _et.fromstring(z_src.read("xl/workbook.xml"))
         src_dn = src_wb_root.find(f"{{{_SS_NS}}}definedNames")
-    if src_dn is not None and len(src_dn) > 0:
+        src_sheet1_ext = None
+        if "xl/worksheets/sheet1.xml" in z_src.namelist():
+            src_ws_root = _et.fromstring(z_src.read("xl/worksheets/sheet1.xml"))
+            src_sheet1_ext = src_ws_root.find(f"{{{_SS_NS}}}extLst")
+
+    restored_ext = False
+    if (src_dn is not None and len(src_dn) > 0) or src_sheet1_ext is not None:
         patched_buf = io.BytesIO()
         with zipfile.ZipFile(io.BytesIO(out_bytes), "r") as zin, zipfile.ZipFile(patched_buf, "w", zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
                 d = zin.read(item.filename)
-                if item.filename == "xl/workbook.xml":
+                if item.filename == "xl/workbook.xml" and src_dn is not None and len(src_dn) > 0:
                     out_wb_root = _et.fromstring(d)
                     out_dn = out_wb_root.find(f"{{{_SS_NS}}}definedNames")
                     if out_dn is None:
@@ -877,8 +1034,25 @@ async def export_workbook(
                     elif len(out_dn) == 0:
                         out_wb_root.replace(out_dn, src_dn)
                         d = _et.tostring(out_wb_root, xml_declaration=True, encoding="UTF-8", standalone="yes")
+                elif item.filename == "xl/worksheets/sheet1.xml" and src_sheet1_ext is not None:
+                    out_ws_root = _et.fromstring(d)
+                    out_ext = out_ws_root.find(f"{{{_SS_NS}}}extLst")
+                    if out_ext is None:
+                        out_ws_root.append(src_sheet1_ext)
+                        d = _et.tostring(out_ws_root, xml_declaration=True, encoding="UTF-8", standalone="yes")
+                    restored_ext = True
                 zout.writestr(item, d)
         out_bytes = patched_buf.getvalue()
+
+    if restored_ext:
+        export_warnings = [
+            (
+                "Data Validation extension (x14:dataValidations) was restored from the source template after OpenPyXL export."
+                if "Data Validation extension is not supported" in w
+                else w
+            )
+            for w in export_warnings
+        ]
 
     if keep_vba:
         # Verify exported xl/vbaProject.bin matches original byte-for-byte

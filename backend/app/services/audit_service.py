@@ -22,6 +22,8 @@ _ALLOWED_METADATA_KEYS = frozenset({
     "status",
     "batch_id",
     "valid_rows",
+    "credit_tx_id",
+    "reverses_transaction_id",
 })
 
 
