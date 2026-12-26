@@ -87,6 +87,25 @@ export function OutstandingDues() {
           e.entry_type.toLowerCase().includes(q)
       )
     : ledger;
+  const filteredRecon = q
+    ? pendingRecon.filter(
+        (b) =>
+          b.flat_number.toLowerCase().includes(q) ||
+          b.bill_number.toLowerCase().includes(q) ||
+          b.bill_month_label.toLowerCase().includes(q) ||
+          b.resident_name.toLowerCase().includes(q) ||
+          b.payments.some((p) => p.receipt_number.toLowerCase().includes(q))
+      )
+    : pendingRecon;
+  const filteredCredits = q
+    ? advanceCredits.filter(
+        (c) =>
+          c.flat_number.toLowerCase().includes(q) ||
+          c.bill_number.toLowerCase().includes(q) ||
+          c.bill_month_label.toLowerCase().includes(q) ||
+          c.resident_name.toLowerCase().includes(q)
+      )
+    : advanceCredits;
 
   return (
     <div className="space-y-5">
@@ -351,14 +370,14 @@ export function OutstandingDues() {
             )}
           </div>
         </div>
-      ) : (
+      ) : subTab === "reconciliation" ? (
         <div className="space-y-4">
-          {pendingRecon.length === 0 ? (
+          {filteredRecon.length === 0 ? (
             <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-sm text-slate-500">
               No unreconciled historical bills pending review.
             </div>
           ) : (
-            pendingRecon.map((b) => (
+            filteredRecon.map((b) => (
               <div key={b.bill_id} className="bg-white rounded-xl border border-slate-200 p-5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
                   <div>
@@ -420,7 +439,7 @@ export function OutstandingDues() {
             ))
           )}
         </div>
-      )}
+      ) : null}
 
       {subTab === "credits" && (
         <div className="space-y-4">
@@ -430,12 +449,12 @@ export function OutstandingDues() {
             credit applications explicitly.
           </div>
 
-          {advanceCredits.length === 0 ? (
+          {filteredCredits.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-xl p-6 text-center text-sm text-slate-500">
               No historical advance credit records found.
             </div>
           ) : (
-            advanceCredits.map((c) => (
+            filteredCredits.map((c) => (
               <div key={c.bill_id} className="bg-white border border-slate-200 rounded-xl p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>

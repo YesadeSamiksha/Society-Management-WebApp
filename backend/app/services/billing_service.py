@@ -221,7 +221,8 @@ async def accrue_interest_for_bill(db: AsyncDatabase, bill_oid: ObjectId, as_of_
         new_acc = to_decimal(bill["accumulated_interest"]) + res.raw_interest
         new_tot_acc = to_decimal(bill.get("total_accrued_interest", bill["accumulated_interest"])) + res.raw_interest
         unpaid_current = to_decimal(bill["current_charges"]) - to_decimal(bill.get("paid_current_charges", "0.00"))
-        new_bal = round_currency(principal + new_acc + unpaid_current)
+        approved_credit = to_decimal(bill.get("approved_credit_applied", "0.00"))
+        new_bal = max(Decimal("0.00"), round_currency(principal + new_acc + unpaid_current - approved_credit))
         new_total_payable = round_currency(principal + new_acc + to_decimal(bill["current_charges"]))
 
         upd = await db.bills.update_one(

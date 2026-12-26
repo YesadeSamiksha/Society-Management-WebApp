@@ -152,7 +152,8 @@ async def record_payment(db: AsyncDatabase, req: PaymentCreateRequest, actor: st
             last_accrued_dt = accrual.period_end_date
 
         # Step 2: Validate & compute allocation via Strategy (preserving sub-paise residual)
-        unpaid_current = current_charges - paid_current_charges
+        approved_credit = to_decimal(bill.get("approved_credit_applied", "0.00"))
+        unpaid_current = max(Decimal("0.00"), current_charges - paid_current_charges - approved_credit)
         balances = BillBalances(
             previous_outstanding_principal=principal,
             accumulated_interest=accumulated_interest,
@@ -268,9 +269,9 @@ async def record_payment(db: AsyncDatabase, req: PaymentCreateRequest, actor: st
             total_accrued_interest += reconciliation.net_adjustment
 
         paid_amount += req.amount
-        unpaid_current_after = current_charges - paid_current_charges
-        balance_due = round_currency(principal + accumulated_interest + unpaid_current_after)
-        total_payable = round_currency(paid_amount + balance_due)
+        unpaid_current_after = max(Decimal("0.00"), current_charges - paid_current_charges - approved_credit)
+        balance_due = max(Decimal("0.00"), round_currency(principal + accumulated_interest + unpaid_current_after))
+        total_payable = round_currency(paid_amount + approved_credit + balance_due)
         new_status = "paid" if balance_due <= Decimal("0.00") else "partial"
 
         # Step 6: Optimistic concurrency update on bills
@@ -379,7 +380,13 @@ async def reverse_payment(
 
         now_utc = datetime.now(timezone.utc)
         orig = await db.payments.find_one({"_id": orig_oid}, session=session)
-        if not orig or orig.get("entry_type") != "payment":
+        if not orig or (
+            orig.get("entry_type") != "payment"
+            and not (
+                orig.get("entry_type") == "historical_import"
+                and orig.get("allocation_status") == "reconciled"
+            )
+        ):
             raise ValueError("Original payment not found.")
 
         already_reversed = await db.payments.find_one(
@@ -485,9 +492,10 @@ async def reverse_payment(
             total_accrued_interest += offset_amt
 
         paid_amount -= orig_amount
-        unpaid_current = current_charges - paid_current_charges
-        balance_due = round_currency(principal + accumulated_interest + unpaid_current)
-        total_payable = round_currency(paid_amount + balance_due)
+        approved_credit = to_decimal(bill.get("approved_credit_applied", "0.00"))
+        unpaid_current = max(Decimal("0.00"), current_charges - paid_current_charges - approved_credit)
+        balance_due = max(Decimal("0.00"), round_currency(principal + accumulated_interest + unpaid_current))
+        total_payable = round_currency(paid_amount + approved_credit + balance_due)
 
         check_date = as_of_date or date.today()
         due_dt = _from_dt_to_date(bill.get("due_date"))
