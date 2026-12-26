@@ -2,8 +2,7 @@ import { useEffect, useState } from "react";
 import {
   api,
   attachUnauthorizedHandler,
-  clearStoredToken,
-  getStoredToken,
+  setCsrfToken,
 } from "./api/client";
 import { BillsManagement } from "./components/BillsManagement";
 import { Dashboard } from "./components/Dashboard";
@@ -22,19 +21,16 @@ export default function App() {
   const [section, setSection] = useState<NavSection>("dashboard");
 
   const verifySession = async () => {
-    const token = getStoredToken();
-    if (!token) {
-      setAdminUser(null);
-      setCheckingAuth(false);
-      return;
-    }
     setCheckingAuth(true);
     try {
       const res = await api.get<AdminUser>("/auth/me");
+      if (res.data.csrf_token) {
+        setCsrfToken(res.data.csrf_token);
+      }
       setAdminUser(res.data);
       setSessionMessage("");
     } catch {
-      clearStoredToken();
+      setCsrfToken(null);
       setAdminUser(null);
     } finally {
       setCheckingAuth(false);
@@ -50,11 +46,17 @@ export default function App() {
     return detach;
   }, []);
 
-  const handleLogout = () => {
-    clearStoredToken();
-    setAdminUser(null);
-    setSessionMessage("");
-    setSection("dashboard");
+  const handleLogout = async () => {
+    try {
+      await api.post("/auth/logout");
+    } catch {
+      // Clear local session state even if server call fails
+    } finally {
+      setCsrfToken(null);
+      setAdminUser(null);
+      setSessionMessage("");
+      setSection("dashboard");
+    }
   };
 
   if (checkingAuth) {

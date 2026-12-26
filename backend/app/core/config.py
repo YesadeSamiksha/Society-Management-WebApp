@@ -29,6 +29,7 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_MAX_ATTEMPTS: int = 5
     LOGIN_RATE_LIMIT_WINDOW_SECONDS: int = 900
     TRUST_PROXY_HEADERS: bool = False
+    PROXY_SECRET: str = ""
 
     MONGODB_URI: str = "mongodb://localhost:27017"
     MONGODB_DB_NAME: str = "society_billing"
@@ -56,6 +57,14 @@ class Settings(BaseSettings):
         return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
 
     @property
+    def cookie_secure(self) -> bool:
+        return self.APP_ENV.strip().lower() != "development"
+
+    @property
+    def auth_cookie_name(self) -> str:
+        return "__Host-access_token" if self.cookie_secure else "access_token"
+
+    @property
     def resolved_templates_dir(self) -> Path:
         p = Path(self.TEMPLATES_DIR)
         if p.is_absolute():
@@ -72,6 +81,8 @@ class Settings(BaseSettings):
             invalid.append("ADMIN_PASSWORD")
         if self.ACCESS_TOKEN_EXPIRE_MINUTES <= 0 or self.ACCESS_TOKEN_EXPIRE_MINUTES > 120:
             invalid.append("ACCESS_TOKEN_EXPIRE_MINUTES (must be between 1 and 120)")
+        if not self.PROXY_SECRET.strip():
+            invalid.append("PROXY_SECRET")
         if invalid:
             raise RuntimeError(
                 f"Production configuration error: {', '.join(invalid)} must be set to non-default values."

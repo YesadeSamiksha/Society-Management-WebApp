@@ -4,6 +4,8 @@ import { Upload, Download, CheckCircle2, AlertTriangle } from "lucide-react";
 import { api } from "../api/client";
 import type { ExcelImportCommitResponse, ExcelInspectResponse } from "../types/api";
 
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+
 function extractError(err: unknown, fallback: string): string {
   if (axios.isAxiosError(err)) {
     const detail = err.response?.data?.detail;
@@ -29,6 +31,10 @@ export function ExcelManagement() {
     e.preventDefault();
     if (!file) {
       setError("Please select an .xlsm, .xlsx, or .csv file first.");
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError("Selected file exceeds the 4 MB upload limit.");
       return;
     }
     setError("");

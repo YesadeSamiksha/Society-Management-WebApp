@@ -9,6 +9,7 @@ export type NavSection =
 export interface AdminUser {
   username: string;
   role: string;
+  csrf_token?: string;
 }
 
 export interface DashboardSummary {

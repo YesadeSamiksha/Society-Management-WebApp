@@ -91,3 +91,7 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
         IndexModel([("key", ASCENDING)], unique=True, name="uniq_login_rate_limit_key"),
         IndexModel([("expires_at", ASCENDING)], expireAfterSeconds=0, name="ttl_login_rate_limit_expires"),
     ])
+    await db.revoked_tokens.create_indexes([
+        IndexModel([("jti", ASCENDING)], unique=True, name="uniq_revoked_jti"),
+        IndexModel([("expires_at", ASCENDING)], expireAfterSeconds=0, name="ttl_revoked_expires"),
+    ])

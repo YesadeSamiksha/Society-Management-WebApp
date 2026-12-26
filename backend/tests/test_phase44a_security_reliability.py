@@ -335,8 +335,8 @@ def test_excel_upload_validation_size_and_export_path_safety(monkeypatch, tmp_pa
         )
         assert r_bad_csv.status_code == 400
 
-        # Oversized upload (> 10 MB) -> 413
-        oversized = b"x" * (10 * 1024 * 1024 + 1024)
+        # Oversized upload (> 4 MB) -> 413
+        oversized = b"x" * (4 * 1024 * 1024 + 1024)
         r_big = tc.post(
             "/api/v1/excel/inspect",
             files={"file": ("big.csv", io.BytesIO(oversized), "text/csv")},
@@ -430,6 +430,7 @@ async def test_session_lifetime_default_and_production_guard(monkeypatch):
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("SECRET_KEY", "a-very-strong-production-secret-value")
     monkeypatch.setenv("ADMIN_PASSWORD", "StrongProdAdminPass!2026")
+    monkeypatch.setenv("PROXY_SECRET", "StrongProdProxySecret!2026")
     monkeypatch.setenv("ACCESS_TOKEN_EXPIRE_MINUTES", "480")
     get_settings.cache_clear()
     try:

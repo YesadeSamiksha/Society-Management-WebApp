@@ -14,7 +14,7 @@ from app.services.excel_service import (
     inspect_and_stage_excel,
 )
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 64 * 1024
 
 router = APIRouter(prefix="/excel", tags=["excel"], dependencies=[Depends(get_current_admin)])
@@ -29,7 +29,7 @@ async def _read_upload_bounded(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYT
             break
         total += len(chunk)
         if total > max_bytes:
-            raise HTTPException(status_code=413, detail="Uploaded file exceeds 10 MB limit.")
+            raise HTTPException(status_code=413, detail="Uploaded file exceeds 4 MB limit.")
         chunks.append(chunk)
     return b"".join(chunks)
 

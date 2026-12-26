@@ -1,6 +1,6 @@
 import { useState } from "react";
 import axios from "axios";
-import { api, setStoredToken } from "../api/client";
+import { api, setCsrfToken } from "../api/client";
 
 interface LoginScreenProps {
   onLoginSuccess: () => void;
@@ -22,14 +22,23 @@ export function LoginScreen({ onLoginSuccess, sessionExpiredMessage }: LoginScre
       const form = new URLSearchParams();
       form.append("username", username.trim());
       form.append("password", password);
-      const res = await api.post<{ access_token: string }>("/auth/login", form);
-      setStoredToken(res.data.access_token);
+      const res = await api.post<{ csrf_token?: string }>("/auth/login", form);
+      if (res.data.csrf_token) {
+        setCsrfToken(res.data.csrf_token);
+      }
       setPassword("");
       onLoginSuccess();
     } catch (err) {
       if (axios.isAxiosError(err)) {
         if (err.response?.status === 401) {
           setError("Invalid administrator username or password.");
+        } else if (err.response?.status === 429) {
+          const detail = err.response.data?.detail;
+          setError(
+            typeof detail === "string"
+              ? detail
+              : "Too many failed login attempts. Please try again later."
+          );
         } else if (err.response) {
           setError("Server error while signing in. Please try again.");
         } else {

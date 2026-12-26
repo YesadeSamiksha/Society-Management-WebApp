@@ -1,31 +1,33 @@
 import axios from "axios";
 
-const API_BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || "http://localhost:8000/api/v1";
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || "/api/v1";
 
-const TOKEN_KEY = "admin_token";
+const MUTATING_METHODS = new Set(["post", "put", "patch", "delete"]);
 
-export function getStoredToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+let inMemoryCsrfToken: string | null = null;
+let handlingUnauthorized = false;
+
+export function setCsrfToken(token: string | null): void {
+  inMemoryCsrfToken = token;
+  if (token) {
+    handlingUnauthorized = false;
+  }
 }
 
-export function setStoredToken(token: string): void {
-  localStorage.setItem(TOKEN_KEY, token);
-}
-
-export function clearStoredToken(): void {
-  localStorage.removeItem(TOKEN_KEY);
+export function getCsrfToken(): string | null {
+  return inMemoryCsrfToken;
 }
 
 export const api = axios.create({
   baseURL: API_BASE_URL,
   timeout: 15000,
+  withCredentials: true,
 });
 
 api.interceptors.request.use((config) => {
-  const token = getStoredToken();
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
+  const method = (config.method || "get").toLowerCase();
+  if (MUTATING_METHODS.has(method) && inMemoryCsrfToken) {
+    config.headers["X-CSRF-Token"] = inMemoryCsrfToken;
   }
   return config;
 });
@@ -35,8 +37,12 @@ export function attachUnauthorizedHandler(onUnauthorized: () => void): () => voi
     (response) => response,
     (error) => {
       if (axios.isAxiosError(error) && error.response?.status === 401) {
-        clearStoredToken();
-        onUnauthorized();
+        const reqUrl = error.config?.url || "";
+        if (!reqUrl.includes("/auth/login") && !handlingUnauthorized) {
+          handlingUnauthorized = true;
+          setCsrfToken(null);
+          onUnauthorized();
+        }
       }
       return Promise.reject(error);
     }
