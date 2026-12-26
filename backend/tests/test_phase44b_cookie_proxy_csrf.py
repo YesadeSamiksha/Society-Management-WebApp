@@ -203,12 +203,35 @@ def test_production_cookie_flags_jti_csrf_and_logout_revocation(phase44b_env, mo
 
 
 def test_health_endpoint_exempt_from_proxy_secret(phase44b_env, monkeypatch):
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.setenv("SECRET_KEY", "StrongProdSecretKeyFor44bTests!2026")
+    monkeypatch.setenv("ADMIN_PASSWORD", "StrongProdAdminPass!2026")
     monkeypatch.setenv("PROXY_SECRET", "StrongProxySecret!2026")
     get_settings.cache_clear()
     tc = TestClient(app)
 
     assert tc.get("/health").status_code == 200
     assert tc.get("/api/v1/auth/me").status_code == 403
+    assert (
+        tc.get("/api/v1/auth/me", headers={"X-Proxy-Secret": "StrongProxySecret!2026"}).status_code
+        == 401
+    )
+
+
+def test_development_allows_requests_without_proxy_secret_when_configured(phase44b_env, monkeypatch):
+    monkeypatch.setenv("APP_ENV", "development")
+    monkeypatch.setenv("PROXY_SECRET", "StrongProxySecret!2026")
+    get_settings.cache_clear()
+    tc = TestClient(app)
+
+    r_login = tc.post(
+        "/api/v1/auth/login",
+        data={"username": "admin", "password": "SyntheticAdminPass!99"},
+    )
+    assert r_login.status_code == 200
+    r_me = tc.get("/api/v1/auth/me")
+    assert r_me.status_code == 200
+    assert r_me.json()["username"] == "admin"
 
 
 def test_bearer_backward_compatibility_preserved(phase44b_env):

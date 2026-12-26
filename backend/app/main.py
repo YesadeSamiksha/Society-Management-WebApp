@@ -71,8 +71,12 @@ def create_app() -> FastAPI:
         cfg = get_settings()
         path = request.url.path
 
-        # 1. Verify X-Proxy-Secret on API routes when PROXY_SECRET is configured
-        if path.startswith("/api/v1") and cfg.PROXY_SECRET:
+        # 1. Verify X-Proxy-Secret on API routes outside local development when configured
+        if (
+            path.startswith("/api/v1")
+            and cfg.APP_ENV.strip().lower() != "development"
+            and cfg.PROXY_SECRET
+        ):
             provided_secret = request.headers.get("x-proxy-secret", "")
             if not hmac.compare_digest(provided_secret, cfg.PROXY_SECRET):
                 return JSONResponse(status_code=403, content={"detail": "Forbidden"})
