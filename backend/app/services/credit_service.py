@@ -13,6 +13,7 @@ from app.db.tenant import tenant_query
 from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.payment import CreditApplicationRequest, CreditReversalRequest
 from app.services.audit_service import write_audit_log
+from app.services.journal_posting_service import post_operational_gl_event
 from app.services.ledger_service import record_ledger_entry
 from app.services.payment_service import IdempotencyConflictError
 
@@ -255,6 +256,23 @@ async def apply_advance_credit(
             metadata={"bill_id": str(bill_oid), "credit_tx_id": str(tx_oid)},
             session=session,
         )
+        await post_operational_gl_event(
+            db,
+            society_id=eff_society_id,
+            event_date=now_utc.date(),
+            voucher_type="Journal",
+            narration=f"Advance Credit Applied ({req.reason})",
+            debit_event_key="advance_credit_liability",
+            credit_event_key="member_receivables_control",
+            amount=apply_amt,
+            source_module="credit_application",
+            source_id=tx_oid,
+            actor=actor,
+            party_type="flat",
+            party_id=str(bill["flat_id"]),
+            reference=bill.get("bill_number"),
+            session=session,
+        )
 
         await write_audit_log(
             db,
@@ -423,6 +441,23 @@ async def reverse_advance_credit(
             debit=rev_amt,
             reference_number=bill.get("bill_number"),
             metadata={"bill_id": str(bill["_id"]), "reverses_transaction_id": str(orig_tx_oid)},
+            session=session,
+        )
+        await post_operational_gl_event(
+            db,
+            society_id=eff_society_id,
+            event_date=now_utc.date(),
+            voucher_type="Reversal",
+            narration=f"Advance Credit Reversal ({req.reason})",
+            debit_event_key="member_receivables_control",
+            credit_event_key="advance_credit_liability",
+            amount=rev_amt,
+            source_module="credit_reversal",
+            source_id=rev_oid,
+            actor=actor,
+            party_type="flat",
+            party_id=str(bill["flat_id"]),
+            reference=bill.get("bill_number"),
             session=session,
         )
 

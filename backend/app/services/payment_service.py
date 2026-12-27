@@ -15,6 +15,7 @@ from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.payment import PaymentCreateRequest, PaymentReversalRequest
 from app.services.allocation_strategy import BillBalances, get_allocation_strategy
 from app.services.audit_service import write_audit_log
+from app.services.journal_posting_service import post_operational_gl_event, reverse_journal_entry
 from app.services.ledger_service import record_ledger_entry
 from app.services.document_service import (
     convert_docx_bytes_to_pdf,
@@ -379,6 +380,23 @@ async def record_payment(
             metadata={"bill_id": str(bill_oid), "payment_mode": req.payment_mode},
             session=session,
         )
+        await post_operational_gl_event(
+            db,
+            society_id=eff_society_id,
+            event_date=req.effective_payment_date,
+            voucher_type="Receipt",
+            narration=f"Payment Receipt {receipt_number} ({req.payment_mode})",
+            debit_event_key="cash" if req.payment_mode == "Cash" else "bank",
+            credit_event_key="member_receivables_control",
+            amount=round_currency(req.amount),
+            source_module="payment",
+            source_id=payment_oid,
+            actor=actor,
+            party_type="flat",
+            party_id=str(flat_oid),
+            reference=receipt_number,
+            session=session,
+        )
 
         payment_doc["id"] = str(payment_oid)
         return payment_doc
@@ -609,6 +627,33 @@ async def reverse_payment(
             metadata={"reverses_payment_id": str(orig_oid), "bill_id": str(bill_oid)},
             session=session,
         )
+        eff_rev_soc_id = society_id if society_id is not None else orig.get("society_id")
+        if eff_rev_soc_id is not None and hasattr(db, "journal_entries"):
+            import inspect
+            orig_je_res = db.journal_entries.find_one(
+                tenant_query(
+                    eff_rev_soc_id,
+                    {
+                        "source_module": "payment",
+                        "source_id": orig_oid,
+                        "voucher_type": "Receipt",
+                        "status": "Posted",
+                    },
+                ),
+                session=session,
+            )
+            orig_je = await orig_je_res if inspect.isawaitable(orig_je_res) else None
+            if orig_je is not None:
+                await reverse_journal_entry(
+                    db,
+                    eff_rev_soc_id,
+                    str(orig_je["_id"]),
+                    idempotency_key=f"pay-rev:{req.idempotency_key}",
+                    reason=req.reason,
+                    reversal_date=now_utc.date(),
+                    actor=actor,
+                    session=session,
+                )
 
         reversal_doc["id"] = str(rev_oid)
         return reversal_doc

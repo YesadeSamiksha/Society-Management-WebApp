@@ -47,7 +47,7 @@ async def _validate_accounting_ready(
     cfg = await db.society_accounting_configs.find_one(tenant_query(soc_id), session=session)
     if not cfg or not cfg.get("accounting_enabled", False):
         raise ValueError("Accounting is disabled for this society.")
-    readiness = await compute_accounting_readiness(db, soc_id, cfg)
+    readiness = await compute_accounting_readiness(db, soc_id, cfg, session=session)
     if not readiness["is_ready"]:
         missing = ", ".join(readiness["missing_requirements"])
         raise ValueError(f"Society accounting configuration is not Ready: {missing}.")
@@ -273,6 +273,18 @@ async def post_journal_entry(
 
         if existing_draft_id is not None:
             je_oid = existing_draft_id
+            current_draft = await db.journal_entries.find_one(tenant_query(soc_id, {"_id": je_oid}), session=s)
+            if not current_draft:
+                raise LookupError("Journal entry not found.")
+            if current_draft.get("status") in ("Posted", "Reversed"):
+                tx_lines = await db.accounting_transactions.find(
+                    tenant_query(soc_id, {"journal_entry_id": je_oid}),
+                    session=s,
+                ).to_list(length=500)
+                return _serialize_journal(current_draft, tx_lines)
+            if current_draft.get("status") not in ("Draft", "Pending_Approval"):
+                raise ValueError(f"Journal with status '{current_draft.get('status')}' cannot be posted.")
+
             upd_fields = {
                 "voucher_no": voucher_no,
                 "financial_year": fy,
@@ -286,11 +298,13 @@ async def post_journal_entry(
                 "posted_at": now,
                 "updated_at": now,
             }
-            await db.journal_entries.update_one(
-                tenant_query(soc_id, {"_id": je_oid}),
+            upd_res = await db.journal_entries.update_one(
+                tenant_query(soc_id, {"_id": je_oid, "status": current_draft["status"]}),
                 {"$set": upd_fields},
                 session=s,
             )
+            if getattr(upd_res, "modified_count", 0) != 1:
+                raise DuplicateResourceError("Journal entry state changed concurrently.")
             je_doc = await db.journal_entries.find_one(tenant_query(soc_id, {"_id": je_oid}), session=s)
         else:
             je_doc = {
@@ -325,10 +339,11 @@ async def post_journal_entry(
             je_oid = res.inserted_id
 
         tx_docs: List[dict] = []
-        for ln in prepared_lines:
+        for idx, ln in enumerate(prepared_lines):
             tx_doc = {
                 "society_id": soc_id,
                 "journal_entry_id": je_oid,
+                "line_index": idx,
                 "account_id": ln["account_id"],
                 "account_code": ln["account_code"],
                 "account_name": ln["account_name"],
@@ -366,7 +381,26 @@ async def post_journal_entry(
     if session is not None:
         return await _tx(session)
     if isinstance(db, AsyncDatabase):
-        return await run_in_transaction(db.client, _tx)
+        try:
+            return await run_in_transaction(db.client, _tx)
+        except DuplicateResourceError:
+            if idempotency_key:
+                found = await db.journal_entries.find_one(tenant_query(soc_id, {"idempotency_key": idempotency_key}))
+                if found and found.get("status") in ("Posted", "Reversed"):
+                    tx_lines = await db.accounting_transactions.find(
+                        tenant_query(soc_id, {"journal_entry_id": found["_id"]})
+                    ).to_list(length=500)
+                    return _serialize_journal(found, tx_lines)
+            if source_id is not None:
+                found = await db.journal_entries.find_one(
+                    tenant_query(soc_id, {"source_module": source_module, "source_id": source_id, "voucher_type": voucher_type})
+                )
+                if found and found.get("status") in ("Posted", "Reversed"):
+                    tx_lines = await db.accounting_transactions.find(
+                        tenant_query(soc_id, {"journal_entry_id": found["_id"]})
+                    ).to_list(length=500)
+                    return _serialize_journal(found, tx_lines)
+            raise
     return await _tx(None)
 
 
@@ -584,48 +618,64 @@ async def approve_and_post_journal(
 ) -> dict:
     soc_id = _require_society(society_id)
     oid = _parse_oid(journal_id, "journal_id")
-    existing = await db.journal_entries.find_one(tenant_query(soc_id, {"_id": oid}))
-    if not existing:
-        raise LookupError("Journal entry not found.")
-    if existing.get("status") in ("Posted", "Reversed"):
-        return await get_journal_entry(db, soc_id, journal_id)
-    if existing.get("status") != "Pending_Approval":
-        raise ValueError("Only Pending_Approval journals can be approved.")
 
-    cfg = await _validate_accounting_ready(db, soc_id)
-    total_amt = to_decimal(existing["total_debit"])
-    mc = (cfg.get("maker_checker") or {}).get("manual_journals") or {}
-    if _requires_maker_checker(cfg, "manual_journals", total_amt) and mc.get("require_distinct_approver", True):
-        if actor == existing.get("created_by"):
-            raise PermissionError("Maker-checker policy prohibits approving your own journal.")
+    async def _tx(s: Optional[AsyncClientSession]) -> dict:
+        existing = await db.journal_entries.find_one(tenant_query(soc_id, {"_id": oid}), session=s)
+        if not existing:
+            raise LookupError("Journal entry not found.")
+        if existing.get("status") in ("Posted", "Reversed"):
+            tx_lines = await db.accounting_transactions.find(
+                tenant_query(soc_id, {"journal_entry_id": oid}), session=s
+            ).to_list(length=500)
+            return _serialize_journal(existing, tx_lines)
+        if existing.get("status") != "Pending_Approval":
+            raise ValueError("Only Pending_Approval journals can be approved.")
 
-    raw_lines = [
-        {
-            "coa_account_id": str(ln["account_id"]),
-            "debit": ln["debit"],
-            "credit": ln["credit"],
-            "description": ln.get("description"),
-            "party_type": ln.get("party_type"),
-            "party_id": ln.get("party_id"),
-            "reference": ln.get("reference"),
-        }
-        for ln in existing.get("lines", [])
-    ]
-    return await post_journal_entry(
-        db,
-        society_id=soc_id,
-        voucher_type=existing["voucher_type"],
-        journal_date=_to_date(existing["journal_date"]),
-        narration=existing["narration"],
-        lines=raw_lines,
-        source_module=existing.get("source_module", "manual"),
-        source_id=existing.get("source_id"),
-        idempotency_key=existing.get("idempotency_key"),
-        actor=existing.get("created_by") or actor,
-        approved_by=actor,
-        allow_control_accounts=False,
-        existing_draft_id=oid,
-    )
+        cfg = await _validate_accounting_ready(db, soc_id, session=s)
+        total_amt = to_decimal(existing["total_debit"])
+        mc = (cfg.get("maker_checker") or {}).get("manual_journals") or {}
+        if _requires_maker_checker(cfg, "manual_journals", total_amt) and mc.get("require_distinct_approver", True):
+            if actor == existing.get("created_by"):
+                raise PermissionError("Maker-checker policy prohibits approving your own journal.")
+
+        raw_lines = [
+            {
+                "coa_account_id": str(ln["account_id"]),
+                "debit": ln["debit"],
+                "credit": ln["credit"],
+                "description": ln.get("description"),
+                "party_type": ln.get("party_type"),
+                "party_id": ln.get("party_id"),
+                "reference": ln.get("reference"),
+            }
+            for ln in existing.get("lines", [])
+        ]
+        return await post_journal_entry(
+            db,
+            society_id=soc_id,
+            voucher_type=existing["voucher_type"],
+            journal_date=_to_date(existing["journal_date"]),
+            narration=existing["narration"],
+            lines=raw_lines,
+            source_module=existing.get("source_module", "manual"),
+            source_id=existing.get("source_id"),
+            idempotency_key=existing.get("idempotency_key"),
+            actor=existing.get("created_by") or actor,
+            approved_by=actor,
+            allow_control_accounts=False,
+            existing_draft_id=oid,
+            session=s,
+        )
+
+    if isinstance(db, AsyncDatabase):
+        try:
+            return await run_in_transaction(db.client, _tx)
+        except DuplicateResourceError:
+            found = await db.journal_entries.find_one(tenant_query(soc_id, {"_id": oid}))
+            if found and found.get("status") in ("Posted", "Reversed"):
+                return await get_journal_entry(db, soc_id, journal_id)
+            raise
+    return await _tx(None)
 
 
 async def reject_journal(
@@ -678,46 +728,62 @@ async def post_eligible_journal(
 ) -> dict:
     soc_id = _require_society(society_id)
     oid = _parse_oid(journal_id, "journal_id")
-    existing = await db.journal_entries.find_one(tenant_query(soc_id, {"_id": oid}))
-    if not existing:
-        raise LookupError("Journal entry not found.")
-    if existing.get("status") in ("Posted", "Reversed"):
-        return await get_journal_entry(db, soc_id, journal_id)
-    if existing.get("status") != "Draft":
-        raise ValueError("Only Draft journals can be directly posted.")
 
-    cfg = await _validate_accounting_ready(db, soc_id)
-    total_amt = to_decimal(existing["total_debit"])
-    if _requires_maker_checker(cfg, "manual_journals", total_amt):
-        raise PermissionError("Maker-checker approval is required; submit this journal for approval.")
+    async def _tx(s: Optional[AsyncClientSession]) -> dict:
+        existing = await db.journal_entries.find_one(tenant_query(soc_id, {"_id": oid}), session=s)
+        if not existing:
+            raise LookupError("Journal entry not found.")
+        if existing.get("status") in ("Posted", "Reversed"):
+            tx_lines = await db.accounting_transactions.find(
+                tenant_query(soc_id, {"journal_entry_id": oid}), session=s
+            ).to_list(length=500)
+            return _serialize_journal(existing, tx_lines)
+        if existing.get("status") != "Draft":
+            raise ValueError("Only Draft journals can be directly posted.")
 
-    raw_lines = [
-        {
-            "coa_account_id": str(ln["account_id"]),
-            "debit": ln["debit"],
-            "credit": ln["credit"],
-            "description": ln.get("description"),
-            "party_type": ln.get("party_type"),
-            "party_id": ln.get("party_id"),
-            "reference": ln.get("reference"),
-        }
-        for ln in existing.get("lines", [])
-    ]
-    return await post_journal_entry(
-        db,
-        society_id=soc_id,
-        voucher_type=existing["voucher_type"],
-        journal_date=_to_date(existing["journal_date"]),
-        narration=existing["narration"],
-        lines=raw_lines,
-        source_module=existing.get("source_module", "manual"),
-        source_id=existing.get("source_id"),
-        idempotency_key=existing.get("idempotency_key"),
-        actor=existing.get("created_by") or actor,
-        approved_by=actor,
-        allow_control_accounts=False,
-        existing_draft_id=oid,
-    )
+        cfg = await _validate_accounting_ready(db, soc_id, session=s)
+        total_amt = to_decimal(existing["total_debit"])
+        if _requires_maker_checker(cfg, "manual_journals", total_amt):
+            raise PermissionError("Maker-checker approval is required; submit this journal for approval.")
+
+        raw_lines = [
+            {
+                "coa_account_id": str(ln["account_id"]),
+                "debit": ln["debit"],
+                "credit": ln["credit"],
+                "description": ln.get("description"),
+                "party_type": ln.get("party_type"),
+                "party_id": ln.get("party_id"),
+                "reference": ln.get("reference"),
+            }
+            for ln in existing.get("lines", [])
+        ]
+        return await post_journal_entry(
+            db,
+            society_id=soc_id,
+            voucher_type=existing["voucher_type"],
+            journal_date=_to_date(existing["journal_date"]),
+            narration=existing["narration"],
+            lines=raw_lines,
+            source_module=existing.get("source_module", "manual"),
+            source_id=existing.get("source_id"),
+            idempotency_key=existing.get("idempotency_key"),
+            actor=existing.get("created_by") or actor,
+            approved_by=actor,
+            allow_control_accounts=False,
+            existing_draft_id=oid,
+            session=s,
+        )
+
+    if isinstance(db, AsyncDatabase):
+        try:
+            return await run_in_transaction(db.client, _tx)
+        except DuplicateResourceError:
+            found = await db.journal_entries.find_one(tenant_query(soc_id, {"_id": oid}))
+            if found and found.get("status") in ("Posted", "Reversed"):
+                return await get_journal_entry(db, soc_id, journal_id)
+            raise
+    return await _tx(None)
 
 
 async def reverse_journal_entry(
@@ -729,6 +795,7 @@ async def reverse_journal_entry(
     reason: str,
     reversal_date: Optional[date] = None,
     actor: str = "admin",
+    session: Optional[AsyncClientSession] = None,
 ) -> dict:
     soc_id = _require_society(society_id)
     orig_oid = _parse_oid(journal_id, "journal_id")
@@ -793,8 +860,8 @@ async def reverse_journal_entry(
         )
 
         now = datetime.now(timezone.utc)
-        await db.journal_entries.update_one(
-            tenant_query(soc_id, {"_id": orig_oid}),
+        upd_orig = await db.journal_entries.update_one(
+            tenant_query(soc_id, {"_id": orig_oid, "status": "Posted"}),
             {
                 "$set": {
                     "status": "Reversed",
@@ -804,6 +871,8 @@ async def reverse_journal_entry(
             },
             session=s,
         )
+        if getattr(upd_orig, "modified_count", 0) != 1:
+            raise DuplicateResourceError("This journal entry has already been reversed.")
         await write_audit_log(
             db,
             action="accounting.journal.reversed",
@@ -816,6 +885,8 @@ async def reverse_journal_entry(
         )
         return rev_je
 
+    if session is not None:
+        return await _tx(session)
     if isinstance(db, AsyncDatabase):
         return await run_in_transaction(db.client, _tx)
     return await _tx(None)
@@ -891,18 +962,23 @@ async def approve_and_post_opening_balance(
         )
 
         now = datetime.now(timezone.utc)
-        await db.opening_balance_drafts.update_one(
-            tenant_query(soc_id, {"_id": draft_oid}),
-            {
-                "$set": {
-                    "status": "Posted",
-                    "journal_entry_id": ObjectId(je["id"]),
-                    "approved_by": actor,
-                    "posted_at": now,
-                }
-            },
-            session=s,
-        )
+        try:
+            upd_ob = await db.opening_balance_drafts.update_one(
+                tenant_query(soc_id, {"_id": draft_oid, "status": "Draft"}),
+                {
+                    "$set": {
+                        "status": "Posted",
+                        "journal_entry_id": ObjectId(je["id"]),
+                        "approved_by": actor,
+                        "posted_at": now,
+                    }
+                },
+                session=s,
+            )
+        except DuplicateKeyError:
+            raise DuplicateResourceError("Opening balances have already been posted for this society.")
+        if getattr(upd_ob, "modified_count", 0) != 1:
+            raise DuplicateResourceError("Opening balance draft was already posted concurrently.")
         updated_draft = await db.opening_balance_drafts.find_one(
             tenant_query(soc_id, {"_id": draft_oid}),
             session=s,
@@ -920,5 +996,106 @@ async def approve_and_post_opening_balance(
         return _serialize_ob_draft(updated_draft)
 
     if isinstance(db, AsyncDatabase):
-        return await run_in_transaction(db.client, _tx)
+        try:
+            return await run_in_transaction(db.client, _tx)
+        except DuplicateResourceError:
+            found = await db.opening_balance_drafts.find_one(tenant_query(soc_id, {"_id": draft_oid}))
+            if found and found.get("status") == "Posted":
+                return _serialize_ob_draft(found)
+            raise
     return await _tx(None)
+
+
+async def post_operational_gl_event(
+    db: AsyncDatabase,
+    *,
+    society_id: Optional[ObjectId],
+    event_date: date | datetime,
+    voucher_type: str,
+    narration: str,
+    debit_event_key: str,
+    credit_event_key: str,
+    amount: Decimal,
+    source_module: str,
+    source_id: ObjectId,
+    actor: str = "system",
+    party_type: Optional[str] = None,
+    party_id: Optional[str] = None,
+    reference: Optional[str] = None,
+    session: Optional[AsyncClientSession] = None,
+) -> Optional[dict]:
+    """
+    Opt-in, go-live-guarded operational GL posting hook.
+    - No-ops safely when society_id is None, accounting_enabled is False, or event_date < accounting_go_live_date.
+    - Fails closed if accounting_enabled is True but configuration is not Ready.
+    - Executes inside the caller's MongoDB session so any GL failure rolls back the originating event.
+    """
+    if society_id is None or not hasattr(db, "society_accounting_configs"):
+        return None
+
+    import inspect
+    cfg_res = db.society_accounting_configs.find_one(tenant_query(society_id), session=session)
+    if not inspect.isawaitable(cfg_res):
+        return None
+    cfg = await cfg_res
+    if not cfg or not cfg.get("accounting_enabled", False):
+        return None
+
+    readiness = await compute_accounting_readiness(db, society_id, cfg, session=session)
+    if not readiness["is_ready"]:
+        missing = ", ".join(readiness["missing_requirements"])
+        raise ValueError(f"Society accounting configuration is incomplete: {missing}.")
+
+    ev_date = _to_date(event_date)
+    go_live = _to_date(cfg.get("accounting_go_live_date"))
+    if go_live is not None and ev_date < go_live:
+        return None
+
+    amt = round_currency(amount)
+    if amt <= Decimal("0.00"):
+        return None
+
+    dr_map = await db.society_accounting_mappings.find_one(
+        tenant_query(society_id, {"event_key": debit_event_key}),
+        session=session,
+    )
+    cr_map = await db.society_accounting_mappings.find_one(
+        tenant_query(society_id, {"event_key": credit_event_key}),
+        session=session,
+    )
+    if not dr_map or not cr_map:
+        raise ValueError(f"Missing accounting mapping for '{debit_event_key}' or '{credit_event_key}'.")
+
+    return await post_journal_entry(
+        db,
+        society_id=society_id,
+        voucher_type=voucher_type,
+        journal_date=ev_date,
+        narration=narration,
+        lines=[
+            {
+                "coa_account_id": str(dr_map["coa_account_id"]),
+                "debit": amt,
+                "credit": Decimal("0.00"),
+                "description": narration,
+                "party_type": party_type,
+                "party_id": party_id,
+                "reference": reference,
+            },
+            {
+                "coa_account_id": str(cr_map["coa_account_id"]),
+                "debit": Decimal("0.00"),
+                "credit": amt,
+                "description": narration,
+                "party_type": party_type,
+                "party_id": party_id,
+                "reference": reference,
+            },
+        ],
+        source_module=source_module,
+        source_id=source_id,
+        actor=actor,
+        approved_by=actor,
+        allow_control_accounts=True,
+        session=session,
+    )

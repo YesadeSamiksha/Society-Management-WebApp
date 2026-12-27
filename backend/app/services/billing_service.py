@@ -15,6 +15,7 @@ from app.db.tenant import tenant_counter_id, tenant_query, tenant_storage_key
 from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.billing import BillDistributionRequest, BillGenerateRequest, BulkBillGenerateRequest
 from app.services.audit_service import write_audit_log
+from app.services.journal_posting_service import post_operational_gl_event
 from app.services.ledger_service import record_ledger_entry
 from app.services.maintenance_config_service import compute_configured_line_items
 from app.services.document_service import (
@@ -132,6 +133,23 @@ async def generate_bill(
             debit=round_currency(current_charges),
             reference_number=bill_number,
             metadata={"bill_id": str(res.inserted_id), "period": f"{req.period_year}-{req.period_month:02d}"},
+            session=session,
+        )
+        await post_operational_gl_event(
+            db,
+            society_id=eff_society_id,
+            event_date=req.bill_date,
+            voucher_type="Billing",
+            narration=f"Maintenance Bill {bill_number} ({bill_month_label})",
+            debit_event_key="member_receivables_control",
+            credit_event_key="maintenance_income",
+            amount=round_currency(current_charges),
+            source_module="billing",
+            source_id=res.inserted_id,
+            actor="system",
+            party_type="flat",
+            party_id=str(flat_oid),
+            reference=bill_number,
             session=session,
         )
         await write_audit_log(
@@ -274,6 +292,23 @@ async def accrue_interest_for_bill(db: AsyncDatabase, bill_oid: ObjectId, as_of_
             debit=res.rounded_interest,
             reference_number=bill["bill_number"],
             metadata={"bill_id": str(bill["_id"]), "overdue_days": res.eligible_overdue_days},
+            session=session,
+        )
+        await post_operational_gl_event(
+            db,
+            society_id=bill.get("society_id"),
+            event_date=as_of_date,
+            voucher_type="Billing",
+            narration=f"Interest Accrual on Bill {bill['bill_number']}",
+            debit_event_key="member_receivables_control",
+            credit_event_key="interest_income",
+            amount=res.rounded_interest,
+            source_module="interest",
+            source_id=int_res.inserted_id,
+            actor="system",
+            party_type="flat",
+            party_id=str(bill["flat_id"]),
+            reference=bill["bill_number"],
             session=session,
         )
 

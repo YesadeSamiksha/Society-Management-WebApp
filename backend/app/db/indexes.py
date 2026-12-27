@@ -193,6 +193,12 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
         IndexModel([("society_id", ASCENDING), ("idempotency_key", ASCENDING)], unique=True, name="uniq_ob_draft_society_idempotency"),
         IndexModel([("society_id", ASCENDING), ("status", ASCENDING), ("go_live_date", ASCENDING)], name="idx_ob_draft_society_status"),
         IndexModel([("society_id", ASCENDING), ("journal_entry_id", ASCENDING)], name="idx_ob_draft_society_je"),
+        IndexModel(
+            [("society_id", ASCENDING), ("status", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"status": "Posted"},
+            name="uniq_ob_draft_society_posted",
+        ),
     ])
     await _create_indexes(db.journal_entries, [
         IndexModel(
@@ -216,6 +222,11 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
         IndexModel([("society_id", ASCENDING), ("status", ASCENDING), ("journal_date", ASCENDING)], name="idx_je_society_status_date"),
     ])
     await _create_indexes(db.accounting_transactions, [
+        IndexModel(
+            [("society_id", ASCENDING), ("journal_entry_id", ASCENDING), ("line_index", ASCENDING)],
+            unique=True,
+            name="uniq_acc_tx_society_je_line",
+        ),
         IndexModel([("society_id", ASCENDING), ("journal_entry_id", ASCENDING)], name="idx_acc_tx_society_je"),
         IndexModel([("society_id", ASCENDING), ("account_id", ASCENDING), ("entry_date", ASCENDING)], name="idx_acc_tx_society_acc_date"),
         IndexModel([("society_id", ASCENDING), ("financial_year", ASCENDING), ("account_id", ASCENDING)], name="idx_acc_tx_society_fy_acc"),

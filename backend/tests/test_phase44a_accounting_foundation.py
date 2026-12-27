@@ -88,7 +88,7 @@ class _InMemoryCollection:
                 return dict(d)
         return None
 
-    def find(self, filt=None):
+    def find(self, filt=None, session=None):
         filt = filt or {}
         return _InMemoryCursor([dict(d) for d in self.docs if self._match(d, filt)])
 

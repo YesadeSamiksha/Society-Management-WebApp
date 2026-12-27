@@ -507,9 +507,14 @@ def _serialize_period(d: dict) -> dict:
 
 # ---------------- SOCIETY ACCOUNTING CONFIGURATION & READINESS ----------------
 
-async def compute_accounting_readiness(db: AsyncDatabase, soc_id: ObjectId, cfg: Optional[dict] = None) -> dict:
+async def compute_accounting_readiness(
+    db: AsyncDatabase,
+    soc_id: ObjectId,
+    cfg: Optional[dict] = None,
+    session: Optional[AsyncClientSession] = None,
+) -> dict:
     if cfg is None:
-        cfg = await db.society_accounting_configs.find_one(tenant_query(soc_id))
+        cfg = await db.society_accounting_configs.find_one(tenant_query(soc_id), session=session)
 
     if not cfg or not cfg.get("accounting_enabled", False):
         return {
@@ -525,7 +530,7 @@ async def compute_accounting_readiness(db: AsyncDatabase, soc_id: ObjectId, cfg:
     if go_live is None:
         missing.append("accounting_go_live_date is required")
 
-    periods = await db.accounting_periods.find(tenant_query(soc_id, {"status": "Open"})).to_list(length=100)
+    periods = await db.accounting_periods.find(tenant_query(soc_id, {"status": "Open"}), session=session).to_list(length=100)
     if not periods:
         missing.append("at least one Open accounting_period is required")
     elif go_live is not None:
@@ -533,11 +538,11 @@ async def compute_accounting_readiness(db: AsyncDatabase, soc_id: ObjectId, cfg:
         if not covers_go_live:
             missing.append("an Open accounting_period covering accounting_go_live_date is required")
 
-    mappings = await db.society_accounting_mappings.find(tenant_query(soc_id)).to_list(length=50)
+    mappings = await db.society_accounting_mappings.find(tenant_query(soc_id), session=session).to_list(length=50)
     mapped_by_key = {m["event_key"]: m for m in mappings}
     active_coas = {
         c["_id"]: c
-        for c in await db.chart_of_accounts.find(tenant_query(soc_id, {"is_active": True})).to_list(length=1000)
+        for c in await db.chart_of_accounts.find(tenant_query(soc_id, {"is_active": True}), session=session).to_list(length=1000)
     }
     required_keys = list(MANDATORY_MAPPING_KEYS)
     if (cfg.get("gst_config") or {}).get("enabled") or (cfg.get("tds_config") or {}).get("enabled"):
@@ -548,7 +553,7 @@ async def compute_accounting_readiness(db: AsyncDatabase, soc_id: ObjectId, cfg:
         if not m or m.get("coa_account_id") not in active_coas:
             missing.append(f"active mapping for '{key}' is required")
 
-    active_banks = await db.bank_accounts.find(tenant_query(soc_id, {"is_active": True})).to_list(length=100)
+    active_banks = await db.bank_accounts.find(tenant_query(soc_id, {"is_active": True}), session=session).to_list(length=100)
     if not active_banks:
         missing.append("at least one active bank_account is required")
 
