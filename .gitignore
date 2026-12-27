@@ -26,3 +26,45 @@ backend/storage/
 *.pdf
 !backend/templates/.gitkeep
 !backend/storage/.gitkeep
+# Environments & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Node / Frontend
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Stitch UI designs - DO NOT COMMIT
+stitch-export/
+stitch-designs/
+stitch/
+**/stitch-export/
+**/stitch-designs/
+**/stitch/
+
+# Generated design exports
+*.fig
+*.sketch
+*.xd
+*.psd
+
+# Private templates, uploads & generated documents (never commit resident data)
+backend/templates/*.xlsm
+backend/templates/*.xlsx
+backend/templates/*.docx
+backend/storage/
+*.xlsm
+*.xlsx
+*.pdf
+!backend/templates/.gitkeep
+!backend/storage/.gitkeep

@@ -1,1 +1,67 @@
 @import "tailwindcss";
+
+@theme {
+  --color-primary: #183B56;
+  --color-on-primary: #FFFFFF;
+  --color-primary-container: #E8F2FF;
+  --color-on-primary-container: #0D334E;
+  --color-secondary: #278A83;
+  --color-on-secondary: #001514;
+  --color-secondary-dark: #006A64;
+  --color-on-secondary-dark: #FFFFFF;
+  --color-secondary-container: #E6F4F3;
+  --color-on-secondary-container: #003734;
+  --color-surface: #F5F7FA;
+  --color-on-surface: #1F2937;
+  --color-surface-card: #FFFFFF;
+  --color-on-surface-card: #1F2937;
+  --color-surface-subtle: #EDF1F8;
+  --color-on-surface-subtle: #1F2937;
+  --color-on-surface-variant: #5A5F65;
+  --color-text-secondary: #6B7280;
+  --color-outline: #E5EAF0;
+  --color-outline-strong: #C2C7CE;
+  --color-success: #15803D;
+  --color-on-success: #FFFFFF;
+  --color-success-container: #DCFCE7;
+  --color-on-success-container: #14532D;
+  --color-warning: #B45309;
+  --color-on-warning: #FFFFFF;
+  --color-warning-container: #FEF3C7;
+  --color-on-warning-container: #78350F;
+  --color-danger: #B91C1C;
+  --color-on-danger: #FFFFFF;
+  --color-danger-container: #FEE2E2;
+  --color-on-danger-container: #7F1D1D;
+
+  --font-headline: "Inter", sans-serif;
+  --font-title: "Inter", sans-serif;
+  --font-body: "Inter", sans-serif;
+  --font-label: "Inter", sans-serif;
+  --font-mono: "Spline Sans Mono", monospace;
+
+  --radius-sm: 6px;
+  --radius-DEFAULT: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-full: 9999px;
+
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 32px;
+  --space-2xl: 48px;
+}
+
+@layer base {
+  body {
+    background-color: var(--color-surface);
+    color: var(--color-on-surface);
+    font-family: var(--font-body);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
