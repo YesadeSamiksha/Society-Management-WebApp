@@ -15,6 +15,7 @@ from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.payment import PaymentCreateRequest, PaymentReversalRequest
 from app.services.allocation_strategy import BillBalances, get_allocation_strategy
 from app.services.audit_service import write_audit_log
+from app.services.ledger_service import record_ledger_entry
 from app.services.document_service import (
     convert_docx_bytes_to_pdf,
     generate_standalone_receipt_docx,
@@ -363,6 +364,21 @@ async def record_payment(
             session=session,
             society_id=eff_society_id,
         )
+        await record_ledger_entry(
+            db,
+            society_id=eff_society_id,
+            flat_id=flat_oid,
+            resident_id=bill.get("resident_id"),
+            transaction_date=req.effective_payment_date,
+            entry_type="payment",
+            source_type="payment",
+            source_id=payment_oid,
+            description=f"Payment Received ({req.payment_mode})",
+            credit=round_currency(req.amount),
+            reference_number=receipt_number,
+            metadata={"bill_id": str(bill_oid), "payment_mode": req.payment_mode},
+            session=session,
+        )
 
         payment_doc["id"] = str(payment_oid)
         return payment_doc
@@ -577,6 +593,21 @@ async def reverse_payment(
             actor=actor,
             session=session,
             society_id=society_id if society_id is not None else orig.get("society_id"),
+        )
+        await record_ledger_entry(
+            db,
+            society_id=society_id if society_id is not None else orig.get("society_id"),
+            flat_id=flat_oid,
+            resident_id=bill.get("resident_id"),
+            transaction_date=now_utc,
+            entry_type="payment_reversal",
+            source_type="payment_reversal",
+            source_id=rev_oid,
+            description=f"Payment Reversal ({orig['receipt_number']}: {req.reason})",
+            debit=round_currency(orig_amount),
+            reference_number=reversal_doc["receipt_number"],
+            metadata={"reverses_payment_id": str(orig_oid), "bill_id": str(bill_oid)},
+            session=session,
         )
 
         reversal_doc["id"] = str(rev_oid)

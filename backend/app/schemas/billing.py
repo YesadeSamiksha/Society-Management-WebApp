@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 from typing import List, Literal, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.schemas.common import MoneyDecimal, PyObjectId
 
@@ -31,7 +31,15 @@ class BillGenerateRequest(BaseModel):
     period_month: int = Field(..., ge=1, le=12)
     bill_date: date
     previous_outstanding_principal: MoneyDecimal = Decimal("0.00")
-    line_items: List[ChargeLineItem]
+    line_items: Optional[List[ChargeLineItem]] = None
+    use_configured_charges: bool = False
+    charge_codes: Optional[List[str]] = None
+
+    @model_validator(mode="after")
+    def _validate_line_items_or_config(self) -> "BillGenerateRequest":
+        if not self.use_configured_charges and self.line_items is None:
+            raise ValueError("line_items is required unless use_configured_charges=True.")
+        return self
 
 
 class BulkBillGenerateRequest(BaseModel):
@@ -39,7 +47,15 @@ class BulkBillGenerateRequest(BaseModel):
     period_month: int = Field(..., ge=1, le=12)
     bill_date: date
     flat_ids: Optional[List[PyObjectId]] = None
-    line_items: List[ChargeLineItem]
+    line_items: Optional[List[ChargeLineItem]] = None
+    use_configured_charges: bool = False
+    charge_codes: Optional[List[str]] = None
+
+    @model_validator(mode="after")
+    def _validate_line_items_or_config(self) -> "BulkBillGenerateRequest":
+        if not self.use_configured_charges and self.line_items is None:
+            raise ValueError("line_items is required unless use_configured_charges=True.")
+        return self
 
 
 class BillDistributionRequest(BaseModel):

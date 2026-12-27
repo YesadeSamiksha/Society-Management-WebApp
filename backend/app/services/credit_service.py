@@ -13,6 +13,7 @@ from app.db.tenant import tenant_query
 from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.payment import CreditApplicationRequest, CreditReversalRequest
 from app.services.audit_service import write_audit_log
+from app.services.ledger_service import record_ledger_entry
 from app.services.payment_service import IdempotencyConflictError
 
 
@@ -239,6 +240,21 @@ async def apply_advance_credit(
         if eff_society_id is not None:
             tx_doc["society_id"] = eff_society_id
         await db.credit_transactions.insert_one(tx_doc, session=session)
+        await record_ledger_entry(
+            db,
+            society_id=eff_society_id,
+            flat_id=bill["flat_id"],
+            resident_id=bill.get("resident_id"),
+            transaction_date=now_utc,
+            entry_type="credit_application",
+            source_type="credit_transaction",
+            source_id=tx_oid,
+            description=f"Advance Credit Applied ({req.reason})",
+            credit=apply_amt,
+            reference_number=bill.get("bill_number"),
+            metadata={"bill_id": str(bill_oid), "credit_tx_id": str(tx_oid)},
+            session=session,
+        )
 
         await write_audit_log(
             db,
@@ -394,6 +410,21 @@ async def reverse_advance_credit(
         if eff_society_id is not None:
             rev_doc["society_id"] = eff_society_id
         await db.credit_transactions.insert_one(rev_doc, session=session)
+        await record_ledger_entry(
+            db,
+            society_id=eff_society_id,
+            flat_id=bill["flat_id"],
+            resident_id=bill.get("resident_id"),
+            transaction_date=now_utc,
+            entry_type="credit_reversal",
+            source_type="credit_transaction",
+            source_id=rev_oid,
+            description=f"Advance Credit Reversal ({req.reason})",
+            debit=rev_amt,
+            reference_number=bill.get("bill_number"),
+            metadata={"bill_id": str(bill["_id"]), "reverses_transaction_id": str(orig_tx_oid)},
+            session=session,
+        )
 
         await write_audit_log(
             db,

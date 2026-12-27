@@ -7,6 +7,20 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     await db.societies.create_indexes([
         IndexModel([("code", ASCENDING)], unique=True, name="uniq_society_code"),
     ])
+    await db.wings.create_indexes([
+        IndexModel([("society_id", ASCENDING), ("code", ASCENDING)], unique=True, name="uniq_wing_society_code"),
+        IndexModel([("society_id", ASCENDING), ("name", ASCENDING)], unique=True, name="uniq_wing_society_name"),
+    ])
+    await db.committee_members.create_indexes([
+        IndexModel([("society_id", ASCENDING), ("is_active", ASCENDING), ("designation", ASCENDING)], name="idx_committee_society_active"),
+    ])
+    await db.staff.create_indexes([
+        IndexModel([("society_id", ASCENDING), ("emp_code", ASCENDING)], unique=True, name="uniq_staff_society_emp_code"),
+    ])
+    await db.vendors.create_indexes([
+        IndexModel([("society_id", ASCENDING), ("name", ASCENDING)], unique=True, name="uniq_vendor_society_name"),
+        IndexModel([("society_id", ASCENDING), ("service_category", ASCENDING), ("status", ASCENDING)], name="idx_vendor_society_cat"),
+    ])
     await db.roles.create_indexes([
         IndexModel([("society_id", ASCENDING), ("name", ASCENDING)], unique=True, name="uniq_role_society_name"),
     ])
@@ -19,6 +33,10 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     ])
     await db.billing_settings.create_indexes([
         IndexModel([("code", ASCENDING)], unique=True),
+    ])
+    await db.maintenance_configs.create_indexes([
+        IndexModel([("society_id", ASCENDING), ("code", ASCENDING)], unique=True, name="uniq_maint_cfg_society_code"),
+        IndexModel([("society_id", ASCENDING), ("is_active", ASCENDING), ("effective_from", ASCENDING)], name="idx_maint_cfg_society_active"),
     ])
     await db.flats.create_indexes([
         IndexModel([("flat_number", ASCENDING)], unique=True),
@@ -106,6 +124,21 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     await db.audit_logs.create_indexes([
         IndexModel([("created_at", ASCENDING), ("action", ASCENDING)]),
         IndexModel([("society_id", ASCENDING), ("created_at", ASCENDING)], name="idx_audit_society_created"),
+    ])
+    await db.member_ledger_entries.create_indexes([
+        IndexModel(
+            [("society_id", ASCENDING), ("source_type", ASCENDING), ("source_id", ASCENDING), ("entry_type", ASCENDING)],
+            unique=True,
+            name="uniq_ledger_society_source_entry",
+        ),
+        IndexModel(
+            [("society_id", ASCENDING), ("flat_id", ASCENDING), ("transaction_date", ASCENDING), ("created_at", ASCENDING)],
+            name="idx_ledger_society_flat_date",
+        ),
+        IndexModel(
+            [("society_id", ASCENDING), ("entry_type", ASCENDING), ("transaction_date", ASCENDING)],
+            name="idx_ledger_society_type_date",
+        ),
     ])
     await db.login_rate_limits.create_indexes([
         IndexModel([("key", ASCENDING)], unique=True, name="uniq_login_rate_limit_key"),

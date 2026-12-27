@@ -15,6 +15,8 @@ from app.db.tenant import tenant_counter_id, tenant_query, tenant_storage_key
 from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.billing import BillDistributionRequest, BillGenerateRequest, BulkBillGenerateRequest
 from app.services.audit_service import write_audit_log
+from app.services.ledger_service import record_ledger_entry
+from app.services.maintenance_config_service import compute_configured_line_items
 from app.services.document_service import (
     build_bill_merge_context,
     convert_docx_bytes_to_pdf,
@@ -57,7 +59,27 @@ async def generate_bill(
         )
         bill_number = f"{str(req.period_year)[2:]}{req.period_month:02d}{c_res['seq']:03d}"
 
-        current_charges = sum((item.amount for item in req.line_items), Decimal("0.00"))
+        if req.use_configured_charges:
+            stored_line_items = await compute_configured_line_items(
+                db,
+                eff_society_id,
+                flat,
+                req.bill_date,
+                charge_codes=req.charge_codes,
+                session=session,
+            )
+            current_charges = sum((to_decimal(item["amount"]) for item in stored_line_items), Decimal("0.00"))
+        else:
+            explicit_items = req.line_items or []
+            stored_line_items = [
+                {
+                    "code": item.code,
+                    "description": item.description,
+                    "amount": to_decimal128(item.amount),
+                }
+                for item in explicit_items
+            ]
+            current_charges = sum((item.amount for item in explicit_items), Decimal("0.00"))
         total_payable = round_currency(req.previous_outstanding_principal + current_charges)
         bill_month_label = date(req.period_year, req.period_month, 1).strftime("%B %y")
 
@@ -69,14 +91,7 @@ async def generate_bill(
             "period_month": req.period_month,
             "bill_month_label": bill_month_label,
             "bill_date": _to_utc_dt(req.bill_date),
-            "line_items": [
-                {
-                    "code": item.code,
-                    "description": item.description,
-                    "amount": to_decimal128(item.amount),
-                }
-                for item in req.line_items
-            ],
+            "line_items": stored_line_items,
             "previous_outstanding_principal": to_decimal128(req.previous_outstanding_principal),
             "current_charges": to_decimal128(current_charges),
             "accumulated_interest": to_decimal128("0.00"),
@@ -104,6 +119,21 @@ async def generate_bill(
         if eff_society_id is not None:
             doc["society_id"] = eff_society_id
         res = await db.bills.insert_one(doc, session=session)
+        await record_ledger_entry(
+            db,
+            society_id=eff_society_id,
+            flat_id=flat_oid,
+            resident_id=doc["resident_id"],
+            transaction_date=req.bill_date,
+            entry_type="bill",
+            source_type="bill",
+            source_id=res.inserted_id,
+            description=f"Maintenance Bill ({bill_month_label})",
+            debit=round_currency(current_charges),
+            reference_number=bill_number,
+            metadata={"bill_id": str(res.inserted_id), "period": f"{req.period_year}-{req.period_month:02d}"},
+            session=session,
+        )
         await write_audit_log(
             db,
             action="bill.generated",
@@ -213,7 +243,7 @@ async def accrue_interest_for_bill(db: AsyncDatabase, bill_oid: ObjectId, as_of_
         if res is None:
             return None
 
-        await db.interest_ledger.insert_one(
+        int_res = await db.interest_ledger.insert_one(
             {
                 "bill_id": bill["_id"],
                 "flat_id": bill["flat_id"],
@@ -229,6 +259,21 @@ async def accrue_interest_for_bill(db: AsyncDatabase, bill_oid: ObjectId, as_of_
                 "trigger_type": "manual_accrual",
                 "posted_at": now_utc,
             },
+            session=session,
+        )
+        await record_ledger_entry(
+            db,
+            society_id=bill.get("society_id"),
+            flat_id=bill["flat_id"],
+            resident_id=bill.get("resident_id"),
+            transaction_date=as_of_date,
+            entry_type="interest",
+            source_type="interest_ledger",
+            source_id=int_res.inserted_id,
+            description=f"Simple Interest Accrual ({bill['bill_number']})",
+            debit=res.rounded_interest,
+            reference_number=bill["bill_number"],
+            metadata={"bill_id": str(bill["_id"]), "overdue_days": res.eligible_overdue_days},
             session=session,
         )
 
@@ -321,6 +366,8 @@ async def bulk_generate_bills(
             bill_date=req.bill_date,
             previous_outstanding_principal=prev_principal,
             line_items=req.line_items,
+            use_configured_charges=req.use_configured_charges,
+            charge_codes=req.charge_codes,
         )
         try:
             doc = await generate_bill(db, single_req, society_id=society_id)

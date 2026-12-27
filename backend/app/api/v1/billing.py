@@ -14,6 +14,12 @@ from app.schemas.billing import (
     BillGenerateRequest,
     BulkBillGenerateRequest,
 )
+from app.schemas.maintenance_config import (
+    MaintenanceConfigCreateRequest,
+    MaintenanceConfigResponse,
+    MaintenanceConfigStatusRequest,
+    MaintenanceConfigUpdateRequest,
+)
 from app.services.billing_service import (
     accrue_interest_as_of,
     bulk_generate_bills,
@@ -22,8 +28,83 @@ from app.services.billing_service import (
     render_and_store_bill_document,
 )
 from app.services.document_service import DocumentTemplateNotFoundError
+from app.services.maintenance_config_service import (
+    create_charge_head,
+    get_charge_head,
+    list_charge_heads,
+    set_charge_head_active,
+    update_charge_head,
+)
+from app.services.society_structure_service import DuplicateResourceError
 
 router = APIRouter(prefix="/billing", tags=["billing"])
+
+
+def _map_cfg_err(exc: Exception) -> HTTPException:
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=403, detail=str(exc))
+    if isinstance(exc, LookupError):
+        return HTTPException(status_code=404, detail=str(exc))
+    if isinstance(exc, DuplicateResourceError):
+        return HTTPException(status_code=409, detail=str(exc))
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/charge-heads", response_model=list[MaintenanceConfigResponse])
+async def list_charge_heads_endpoint(
+    active_only: bool | None = None,
+    auth: AuthContext = Depends(require_permission("billing:config:read")),
+):
+    try:
+        return await list_charge_heads(get_db(), auth.society_id, active_only=active_only)
+    except Exception as exc:
+        raise _map_cfg_err(exc)
+
+
+@router.get("/charge-heads/{head_id}", response_model=MaintenanceConfigResponse)
+async def get_charge_head_endpoint(
+    head_id: str,
+    auth: AuthContext = Depends(require_permission("billing:config:read")),
+):
+    try:
+        return await get_charge_head(get_db(), head_id, auth.society_id)
+    except Exception as exc:
+        raise _map_cfg_err(exc)
+
+
+@router.post("/charge-heads", response_model=MaintenanceConfigResponse, status_code=201)
+async def create_charge_head_endpoint(
+    payload: MaintenanceConfigCreateRequest,
+    auth: AuthContext = Depends(require_permission("billing:config:write")),
+):
+    try:
+        return await create_charge_head(get_db(), payload, auth.society_id, auth.username)
+    except Exception as exc:
+        raise _map_cfg_err(exc)
+
+
+@router.patch("/charge-heads/{head_id}", response_model=MaintenanceConfigResponse)
+async def update_charge_head_endpoint(
+    head_id: str,
+    payload: MaintenanceConfigUpdateRequest,
+    auth: AuthContext = Depends(require_permission("billing:config:write")),
+):
+    try:
+        return await update_charge_head(get_db(), head_id, payload, auth.society_id, auth.username)
+    except Exception as exc:
+        raise _map_cfg_err(exc)
+
+
+@router.patch("/charge-heads/{head_id}/status", response_model=MaintenanceConfigResponse)
+async def set_charge_head_status_endpoint(
+    head_id: str,
+    payload: MaintenanceConfigStatusRequest,
+    auth: AuthContext = Depends(require_permission("billing:config:write")),
+):
+    try:
+        return await set_charge_head_active(get_db(), head_id, payload.is_active, auth.society_id, auth.username)
+    except Exception as exc:
+        raise _map_cfg_err(exc)
 
 
 def _serialize_bill(

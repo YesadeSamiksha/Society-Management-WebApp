@@ -92,8 +92,27 @@ class _InMemoryCollection:
             if self._matches(d, filt):
                 for k, v in update.get("$set", {}).items():
                     d[k] = v
+                for k, v in update.get("$inc", {}).items():
+                    d[k] = d.get(k, 0) + v
                 return SimpleNamespace(matched_count=1, modified_count=1)
         return SimpleNamespace(matched_count=0, modified_count=0)
+
+    async def find_one_and_update(self, filt, update, upsert=False, return_document=None, session=None):
+        target = None
+        for d in self.docs:
+            if self._matches(d, filt):
+                target = d
+                break
+        if target is None:
+            if not upsert:
+                return None
+            target = dict(filt)
+            self.docs.append(target)
+        for k, v in update.get("$set", {}).items():
+            target[k] = v
+        for k, v in update.get("$inc", {}).items():
+            target[k] = target.get(k, 0) + v
+        return target
 
     async def update_many(self, filt, update):
         count = 0
@@ -160,6 +179,12 @@ def _make_fake_db():
     db.counters = _InMemoryCollection([])
     db.users = _InMemoryCollection([])
     db.roles = _InMemoryCollection([])
+    db.wings = _InMemoryCollection([])
+    db.committee_members = _InMemoryCollection([])
+    db.staff = _InMemoryCollection([])
+    db.vendors = _InMemoryCollection([])
+    db.maintenance_configs = _InMemoryCollection([])
+    db.member_ledger_entries = _InMemoryCollection([])
 
     return db, SimpleNamespace(
         soc1=soc1, soc2=soc2, flat1_s1=flat1_s1, flat2_s1=flat2_s1, flat1_s2=flat1_s2,
