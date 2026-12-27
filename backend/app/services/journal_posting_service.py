@@ -809,7 +809,26 @@ async def reverse_journal_entry(
             tenant_query(soc_id, {"idempotency_key": idempotency_key}),
             session=s,
         )
-        if existing_idem and existing_idem.get("status") == "Posted":
+        if existing_idem is not None:
+            matches_target = (
+                existing_idem.get("society_id") == soc_id
+                and existing_idem.get("voucher_type") == "Reversal"
+                and existing_idem.get("source_module") == "journal_reversal"
+                and existing_idem.get("source_id") == orig_oid
+                and existing_idem.get("reverses_journal_id") == orig_oid
+            )
+            if not matches_target:
+                raise DuplicateResourceError(
+                    "Reversal idempotency key is already used for a different journal or operation."
+                )
+            if existing_idem.get("status") != "Posted":
+                raise DuplicateResourceError(
+                    f"Reversal idempotency key already exists with non-Posted status '{existing_idem.get('status')}'."
+                )
+            if orig.get("status") != "Reversed" or orig.get("reversed_by_journal_id") != existing_idem["_id"]:
+                raise DuplicateResourceError(
+                    "Existing Posted reversal is not consistently linked to the original journal."
+                )
             tx_lines = await db.accounting_transactions.find(
                 tenant_query(soc_id, {"journal_entry_id": existing_idem["_id"]}),
                 session=s,

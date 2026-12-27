@@ -543,6 +543,56 @@ async def test_integration_phase44b21_payment_reversal_integrity_and_edge_cases(
         )
     assert await db.journal_entries.count_documents({"society_id": soc_a, "source_module": "journal_reversal", "source_id": je_p["_id"]}) == 1
 
+    # Cross-society payment reversal attempt -> rejected, cannot mutate soc_dis payment/bill
+    with pytest.raises(ValueError, match="Original payment not found"):
+        await reverse_payment(
+            db,
+            str(dis_pay["_id"]),
+            PaymentReversalRequest(idempotency_key=f"crossrev-{run_tag}", reason="Cross society attempt"),
+            society_id=soc_a,
+        )
+
+    # Reversal transaction rollback leaves both original journal and reversal state unchanged
+    from app.schemas.journal import JournalLineInput
+    from app.services.journal_posting_service import post_journal_entry, reverse_journal_entry
+    exp_acc = await create_account(
+        db, soc_a,
+        AccountCreateRequest(code="EXP-RB", name="Rollback Exp", account_group="Expense", account_type="Operating Expense", normal_balance="Debit"),
+    )
+    ap_doc = await db.chart_of_accounts.find_one({"society_id": soc_a, "code": "LIAB-AP"})
+    je_rb = await post_journal_entry(
+        db,
+        society_id=soc_a,
+        voucher_type="Journal",
+        journal_date=date(2026, 6, 10),
+        narration="Before reversal rollback",
+        idempotency_key=f"jerb-{run_tag}",
+        lines=[
+            JournalLineInput(coa_account_id=exp_acc["id"], debit=Decimal("150.00")),
+            JournalLineInput(coa_account_id=str(ap_doc["_id"]), credit=Decimal("150.00")),
+        ],
+    )
+    orig_write_audit = journal_posting_service.write_audit_log
+
+    async def _fail_on_reversal(*args, **kwargs):
+        if kwargs.get("action") == "accounting.journal.reversed":
+            raise RuntimeError("simulated reversal rollback")
+        return await orig_write_audit(*args, **kwargs)
+
+    journal_posting_service.write_audit_log = _fail_on_reversal
+    try:
+        with pytest.raises(RuntimeError, match="simulated reversal rollback"):
+            await reverse_journal_entry(
+                db, soc_a, je_rb["id"], idempotency_key=f"jerbrev-{run_tag}", reason="Rollback test"
+            )
+    finally:
+        journal_posting_service.write_audit_log = orig_write_audit
+
+    je_rb_after = await db.journal_entries.find_one({"_id": ObjectId(je_rb["id"])})
+    assert je_rb_after["status"] == "Posted"
+    assert je_rb_after["reversed_by_journal_id"] is None
+    assert await db.journal_entries.count_documents({"society_id": soc_a, "source_module": "journal_reversal", "source_id": ObjectId(je_rb["id"])}) == 0
+
     for col in (
         "chart_of_accounts", "accounting_periods", "society_accounting_configs",
         "society_accounting_mappings", "bank_accounts", "journal_entries",

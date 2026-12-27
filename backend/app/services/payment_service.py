@@ -146,8 +146,9 @@ async def record_payment(
             last_accrued_through_date=last_accrued_dt,
             as_of_date=cutoff_date,
         )
+        eff_society_id = society_id if society_id is not None else bill.get("society_id")
         if accrual is not None:
-            await db.interest_ledger.insert_one(
+            int_res = await db.interest_ledger.insert_one(
                 {
                     "bill_id": bill_oid,
                     "flat_id": flat_oid,
@@ -165,6 +166,24 @@ async def record_payment(
                 },
                 session=session,
             )
+            if accrual.rounded_interest > Decimal("0.00"):
+                await post_operational_gl_event(
+                    db,
+                    society_id=eff_society_id,
+                    event_date=cutoff_date,
+                    voucher_type="Billing",
+                    narration=f"Interest Accrual on Bill {bill.get('bill_number', str(bill_oid))}",
+                    debit_event_key="member_receivables_control",
+                    credit_event_key="interest_income",
+                    amount=accrual.rounded_interest,
+                    source_module="interest",
+                    source_id=int_res.inserted_id,
+                    actor=actor,
+                    party_type="flat",
+                    party_id=str(flat_oid),
+                    reference=bill.get("bill_number"),
+                    session=session,
+                )
             accumulated_interest += accrual.raw_interest
             total_accrued_interest += accrual.raw_interest
             last_accrued_dt = accrual.period_end_date
@@ -299,7 +318,7 @@ async def record_payment(
 
         # Step 6: Optimistic concurrency update on bills
         upd = await db.bills.update_one(
-            {"_id": bill_oid, "version": bill_version},
+            tenant_query(eff_society_id, {"_id": bill_oid, "version": bill_version}),
             {
                 "$set": {
                     "previous_outstanding_principal": to_decimal128(principal),
@@ -425,6 +444,8 @@ async def reverse_payment(
         raise IdempotencyConflictError("Idempotency key reused with a different payload.")
 
     client = get_client()
+    if not ObjectId.is_valid(payment_id):
+        raise ValueError("Invalid payment ID.")
     orig_oid = ObjectId(payment_id)
 
     async def _tx(session: AsyncClientSession) -> dict:
@@ -448,8 +469,10 @@ async def reverse_payment(
         ):
             raise ValueError("Original payment not found.")
 
+        eff_society_id = society_id if society_id is not None else orig.get("society_id")
+
         already_reversed = await db.payments.find_one(
-            {"entry_type": "reversal", "reverses_payment_id": orig_oid},
+            tenant_query(eff_society_id, {"entry_type": "reversal", "reverses_payment_id": orig_oid}),
             session=session,
         )
         if already_reversed:
@@ -457,7 +480,7 @@ async def reverse_payment(
 
         bill_oid = orig["bill_id"]
         flat_oid = orig["flat_id"]
-        bill = await db.bills.find_one({"_id": bill_oid}, session=session)
+        bill = await db.bills.find_one(tenant_query(eff_society_id, {"_id": bill_oid}), session=session)
         if not bill:
             raise ValueError("Associated bill not found.")
         bill_version = int(bill.get("version", 0))
@@ -480,6 +503,8 @@ async def reverse_payment(
             "policy_version": orig["policy_version"],
             "receipt_number": f"REV-{orig['receipt_number']}",
         }
+        if eff_society_id is not None:
+            reversal_doc["society_id"] = eff_society_id
         rev_res = await db.payments.insert_one(reversal_doc, session=session)
         rev_oid = rev_res.inserted_id
 
@@ -492,7 +517,9 @@ async def reverse_payment(
         paid_current_charges = to_decimal(bill.get("paid_current_charges", "0.00"))
         paid_amount = to_decimal(bill.get("paid_amount", "0.00"))
 
-        orig_allocs = await db.payment_allocations.find({"payment_id": orig_oid}, session=session).to_list(length=10)
+        orig_allocs = await db.payment_allocations.find(
+            {"payment_id": orig_oid, "bill_id": bill_oid}, session=session
+        ).to_list(length=10)
         for alloc in orig_allocs:
             amt = to_decimal(alloc["amount"])
             residual = to_decimal(alloc.get("rounding_residual", "0.00"))
@@ -523,7 +550,7 @@ async def reverse_payment(
 
         # Offset any backdated reconciliation ledger entries created by the original payment
         recon_entries = await db.interest_ledger.find(
-            {"trigger_reference_id": orig_oid},
+            {"trigger_reference_id": orig_oid, "bill_id": bill_oid},
             session=session,
         ).to_list(length=20)
         for idx, entry in enumerate(recon_entries):
@@ -571,7 +598,7 @@ async def reverse_payment(
             new_status = "within_deadline"
 
         upd = await db.bills.update_one(
-            {"_id": bill_oid, "version": bill_version},
+            tenant_query(eff_society_id, {"_id": bill_oid, "version": bill_version}),
             {
                 "$set": {
                     "previous_outstanding_principal": to_decimal128(principal),

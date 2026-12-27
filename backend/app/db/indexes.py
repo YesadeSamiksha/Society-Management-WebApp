@@ -231,3 +231,13 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
         IndexModel([("society_id", ASCENDING), ("account_id", ASCENDING), ("entry_date", ASCENDING)], name="idx_acc_tx_society_acc_date"),
         IndexModel([("society_id", ASCENDING), ("financial_year", ASCENDING), ("account_id", ASCENDING)], name="idx_acc_tx_society_fy_acc"),
     ])
+    await _create_indexes(db.vendor_invoices, [
+        IndexModel([("society_id", ASCENDING), ("vendor_id", ASCENDING), ("invoice_no", ASCENDING)], unique=True, name="uniq_vi_society_vendor_invno"),
+        IndexModel([("society_id", ASCENDING), ("idempotency_key", ASCENDING)], unique=True, name="uniq_vi_society_idempotency"),
+        IndexModel([("society_id", ASCENDING), ("status", ASCENDING), ("invoice_date", ASCENDING)], name="idx_vi_society_status_date"),
+    ])
+    await _create_indexes(db.income_expenses, [
+        IndexModel([("society_id", ASCENDING), ("idempotency_key", ASCENDING)], unique=True, name="uniq_ie_society_idempotency"),
+        IndexModel([("society_id", ASCENDING), ("entry_type", ASCENDING), ("status", ASCENDING), ("entry_date", ASCENDING)], name="idx_ie_society_type_status_date"),
+        IndexModel([("society_id", ASCENDING), ("vendor_invoice_id", ASCENDING)], name="idx_ie_society_vendor_invoice"),
+    ])

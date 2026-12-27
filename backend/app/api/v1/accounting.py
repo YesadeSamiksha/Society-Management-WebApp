@@ -31,6 +31,15 @@ from app.schemas.journal import (
     JournalListResponse,
     OpeningBalanceApproveRequest,
 )
+from app.schemas.treasury import (
+    IncomeExpenseCreateRequest,
+    IncomeExpenseListResponse,
+    IncomeExpenseResponse,
+    TreasuryActionRequest,
+    VendorInvoiceCreateRequest,
+    VendorInvoiceListResponse,
+    VendorInvoiceResponse,
+)
 from app.services.accounting_foundation_service import (
     compute_accounting_readiness,
     create_account,
@@ -62,6 +71,21 @@ from app.services.journal_posting_service import (
     reverse_journal_entry,
     submit_journal_for_approval,
     update_journal_draft,
+)
+from app.services.treasury_service import (
+    approve_income_expense,
+    approve_vendor_invoice,
+    create_income_expense,
+    create_vendor_invoice,
+    get_vendor_invoice,
+    list_income_expenses,
+    list_vendor_invoices,
+    post_income_expense,
+    post_vendor_invoice,
+    reject_income_expense,
+    reject_vendor_invoice,
+    reverse_income_expense,
+    reverse_vendor_invoice,
 )
 from app.services.society_structure_service import DuplicateResourceError
 
@@ -427,6 +451,179 @@ async def reverse_journal_endpoint(
             get_db(),
             auth.society_id,
             journal_id,
+            idempotency_key=req.idempotency_key,
+            reason=req.reason,
+            reversal_date=req.reversal_date,
+            actor=auth.username,
+        )
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+# ---------------- VENDOR INVOICES ----------------
+
+@router.get("/vendor-invoices", response_model=VendorInvoiceListResponse)
+async def list_vendor_invoices_endpoint(
+    status: Optional[str] = Query(default=None),
+    vendor_id: Optional[str] = Query(default=None),
+    auth: AuthContext = Depends(require_permission("accounting:read")),
+):
+    try:
+        return await list_vendor_invoices(get_db(), auth.society_id, status=status, vendor_id=vendor_id)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/vendor-invoices", response_model=VendorInvoiceResponse, status_code=201)
+async def create_vendor_invoice_endpoint(
+    req: VendorInvoiceCreateRequest,
+    auth: AuthContext = Depends(require_permission("accounting:write")),
+):
+    try:
+        return await create_vendor_invoice(get_db(), auth.society_id, req, actor=auth.username)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.get("/vendor-invoices/{invoice_id}", response_model=VendorInvoiceResponse)
+async def get_vendor_invoice_endpoint(
+    invoice_id: str,
+    auth: AuthContext = Depends(require_permission("accounting:read")),
+):
+    try:
+        return await get_vendor_invoice(get_db(), auth.society_id, invoice_id)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/vendor-invoices/{invoice_id}/approve", response_model=VendorInvoiceResponse)
+async def approve_vendor_invoice_endpoint(
+    invoice_id: str,
+    auth: AuthContext = Depends(require_permission("accounting:approve")),
+):
+    try:
+        return await approve_vendor_invoice(get_db(), auth.society_id, invoice_id, actor=auth.username)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/vendor-invoices/{invoice_id}/post", response_model=VendorInvoiceResponse)
+async def post_vendor_invoice_endpoint(
+    invoice_id: str,
+    auth: AuthContext = Depends(require_permission("accounting:write")),
+):
+    try:
+        return await post_vendor_invoice(get_db(), auth.society_id, invoice_id, actor=auth.username)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/vendor-invoices/{invoice_id}/reject", response_model=VendorInvoiceResponse)
+async def reject_vendor_invoice_endpoint(
+    invoice_id: str,
+    req: TreasuryActionRequest,
+    auth: AuthContext = Depends(require_permission("accounting:approve")),
+):
+    try:
+        return await reject_vendor_invoice(get_db(), auth.society_id, invoice_id, req.reason, actor=auth.username)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/vendor-invoices/{invoice_id}/reverse", response_model=VendorInvoiceResponse)
+async def reverse_vendor_invoice_endpoint(
+    invoice_id: str,
+    req: TreasuryActionRequest,
+    auth: AuthContext = Depends(require_permission("accounting:reverse")),
+):
+    try:
+        if not req.idempotency_key or not req.reason:
+            raise ValueError("idempotency_key and reason are required to reverse a vendor invoice.")
+        return await reverse_vendor_invoice(
+            get_db(),
+            auth.society_id,
+            invoice_id,
+            idempotency_key=req.idempotency_key,
+            reason=req.reason,
+            reversal_date=req.reversal_date,
+            actor=auth.username,
+        )
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+# ---------------- INCOME & EXPENSES ----------------
+
+@router.get("/income-expenses", response_model=IncomeExpenseListResponse)
+async def list_income_expenses_endpoint(
+    entry_type: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    auth: AuthContext = Depends(require_permission("accounting:read")),
+):
+    try:
+        return await list_income_expenses(get_db(), auth.society_id, entry_type=entry_type, status=status)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/income-expenses", response_model=IncomeExpenseResponse, status_code=201)
+async def create_income_expense_endpoint(
+    req: IncomeExpenseCreateRequest,
+    auth: AuthContext = Depends(require_permission("accounting:write")),
+):
+    try:
+        return await create_income_expense(get_db(), auth.society_id, req, actor=auth.username)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/income-expenses/{entry_id}/approve", response_model=IncomeExpenseResponse)
+async def approve_income_expense_endpoint(
+    entry_id: str,
+    auth: AuthContext = Depends(require_permission("accounting:approve")),
+):
+    try:
+        return await approve_income_expense(get_db(), auth.society_id, entry_id, actor=auth.username)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/income-expenses/{entry_id}/post", response_model=IncomeExpenseResponse)
+async def post_income_expense_endpoint(
+    entry_id: str,
+    auth: AuthContext = Depends(require_permission("accounting:write")),
+):
+    try:
+        return await post_income_expense(get_db(), auth.society_id, entry_id, actor=auth.username)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/income-expenses/{entry_id}/reject", response_model=IncomeExpenseResponse)
+async def reject_income_expense_endpoint(
+    entry_id: str,
+    req: TreasuryActionRequest,
+    auth: AuthContext = Depends(require_permission("accounting:approve")),
+):
+    try:
+        return await reject_income_expense(get_db(), auth.society_id, entry_id, req.reason, actor=auth.username)
+    except Exception as exc:
+        raise _map_err(exc)
+
+
+@router.post("/income-expenses/{entry_id}/reverse", response_model=IncomeExpenseResponse)
+async def reverse_income_expense_endpoint(
+    entry_id: str,
+    req: TreasuryActionRequest,
+    auth: AuthContext = Depends(require_permission("accounting:reverse")),
+):
+    try:
+        if not req.idempotency_key or not req.reason:
+            raise ValueError("idempotency_key and reason are required to reverse an entry.")
+        return await reverse_income_expense(
+            get_db(),
+            auth.society_id,
+            entry_id,
             idempotency_key=req.idempotency_key,
             reason=req.reason,
             reversal_date=req.reversal_date,

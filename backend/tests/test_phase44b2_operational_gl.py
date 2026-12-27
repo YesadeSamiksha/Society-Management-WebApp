@@ -22,8 +22,11 @@ from app.services.accounting_foundation_service import (
 )
 from app.services.journal_posting_service import (
     approve_and_post_opening_balance,
+    post_journal_entry,
     post_operational_gl_event,
+    reverse_journal_entry,
 )
+from app.schemas.journal import JournalLineInput
 from app.services.society_structure_service import DuplicateResourceError
 from tests.test_phase44b1_journal_engine import _make_db, _setup_ready_society
 
@@ -125,3 +128,108 @@ async def test_opening_balance_duplicate_resource_recovery(monkeypatch):
     )
     assert recovered["id"] == ob["id"]
     assert recovered["status"] == "Posted"
+
+
+@pytest.mark.asyncio
+async def test_reversal_idempotency_key_cross_journal_rejection_and_same_journal_retry():
+    db = _make_db()
+    soc_a = ObjectId()
+    _, _, liab_ap, exp_rep, _ = await _setup_ready_society(db, soc_a, maker_checker_enabled=False)
+
+    je1 = await post_journal_entry(
+        db,
+        society_id=soc_a,
+        voucher_type="Journal",
+        journal_date=date(2026, 4, 10),
+        narration="Journal 1",
+        idempotency_key="je-orig-1",
+        lines=[
+            JournalLineInput(coa_account_id=exp_rep["id"], debit=Decimal("100.00")),
+            JournalLineInput(coa_account_id=liab_ap["id"], credit=Decimal("100.00")),
+        ],
+    )
+    je2 = await post_journal_entry(
+        db,
+        society_id=soc_a,
+        voucher_type="Journal",
+        journal_date=date(2026, 4, 11),
+        narration="Journal 2",
+        idempotency_key="je-orig-2",
+        lines=[
+            JournalLineInput(coa_account_id=exp_rep["id"], debit=Decimal("200.00")),
+            JournalLineInput(coa_account_id=liab_ap["id"], credit=Decimal("200.00")),
+        ],
+    )
+
+    rev1 = await reverse_journal_entry(
+        db, soc_a, je1["id"], idempotency_key="shared-rev-key", reason="Rev JE1", actor="admin1"
+    )
+
+    # Retrying exact same reversal for je1 returns rev1 idempotently
+    rev1_retry = await reverse_journal_entry(
+        db, soc_a, je1["id"], idempotency_key="shared-rev-key", reason="Rev JE1", actor="admin1"
+    )
+    assert rev1_retry["id"] == rev1["id"]
+
+    # Reusing same reversal idempotency_key for a DIFFERENT original journal je2 must be rejected
+    with pytest.raises(DuplicateResourceError, match="different journal"):
+        await reverse_journal_entry(
+            db, soc_a, je2["id"], idempotency_key="shared-rev-key", reason="Rev JE2", actor="admin1"
+        )
+    je2_after = await db.journal_entries.find_one({"_id": ObjectId(je2["id"])})
+    assert je2_after["status"] == "Posted"
+
+    # Reusing a non-reversal journal's idempotency_key for a reversal must also be rejected
+    with pytest.raises(DuplicateResourceError, match="different journal"):
+        await reverse_journal_entry(
+            db, soc_a, je2["id"], idempotency_key="je-orig-1", reason="Misuse", actor="admin1"
+        )
+
+    # Matching reversal in Draft or Pending_Approval status must be rejected (never continue)
+    for idx, bad_status in enumerate(("Draft", "Pending_Approval")):
+        je_tmp = await post_journal_entry(
+            db,
+            society_id=soc_a,
+            voucher_type="Journal",
+            journal_date=date(2026, 4, 12 + idx),
+            narration=f"Tmp {bad_status}",
+            idempotency_key=f"je-tmp-{bad_status}",
+            lines=[
+                JournalLineInput(coa_account_id=exp_rep["id"], debit=Decimal("50.00")),
+                JournalLineInput(coa_account_id=liab_ap["id"], credit=Decimal("50.00")),
+            ],
+        )
+        bad_key = f"rev-bad-{bad_status}"
+        await db.journal_entries.insert_one({
+            "_id": ObjectId(),
+            "society_id": soc_a,
+            "voucher_type": "Reversal",
+            "source_module": "journal_reversal",
+            "source_id": ObjectId(je_tmp["id"]),
+            "reverses_journal_id": ObjectId(je_tmp["id"]),
+            "idempotency_key": bad_key,
+            "status": bad_status,
+            "lines": [],
+        })
+        with pytest.raises(DuplicateResourceError, match="non-Posted status"):
+            await reverse_journal_entry(
+                db, soc_a, je_tmp["id"], idempotency_key=bad_key, reason="Bad status", actor="admin1"
+            )
+
+    # Posted reversal whose original journal is not properly linked must be rejected
+    unlinked_key = "rev-unlinked-posted"
+    await db.journal_entries.insert_one({
+        "_id": ObjectId(),
+        "society_id": soc_a,
+        "voucher_type": "Reversal",
+        "source_module": "journal_reversal",
+        "source_id": ObjectId(je2["id"]),
+        "reverses_journal_id": ObjectId(je2["id"]),
+        "idempotency_key": unlinked_key,
+        "status": "Posted",
+        "lines": [],
+    })
+    with pytest.raises(DuplicateResourceError, match="not consistently linked"):
+        await reverse_journal_entry(
+            db, soc_a, je2["id"], idempotency_key=unlinked_key, reason="Unlinked", actor="admin1"
+        )
