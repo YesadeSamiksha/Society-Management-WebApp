@@ -13,8 +13,12 @@ from app.schemas.payment import (
     PaymentCreateRequest,
     PaymentReversalRequest,
 )
+from pymongo.errors import DuplicateKeyError
 from app.db.decimal_utils import to_decimal128
-from app.db.migrations.m001_multi_society_foundation import run_m001_migration
+from app.db.migrations.m001_multi_society_foundation import (
+    check_bill_number_index_readiness,
+    run_m001_migration,
+)
 from app.services import billing_service, payment_service
 from app.services.billing_service import generate_bill
 from app.services.credit_service import apply_advance_credit, reverse_advance_credit
@@ -487,7 +491,94 @@ async def test_integration_phase43_indexes_and_m001_dry_run_in_single_loop(mongo
         assert len(idx_info) >= 2, f"Expected compound indexes on {col}"
 
     dry_code = f"dry_{run_tag}"
-    report = await run_m001_migration(db, dry_run=True, society_code=dry_code)
-    assert report["dry_run"] is True
-    assert report["society_code"] == dry_code
+    report1 = await run_m001_migration(db, dry_run=True, society_code=dry_code)
+    report2 = await run_m001_migration(db, dry_run=True, society_code=dry_code)
+    assert report1["dry_run"] is True
+    assert report1["society_code"] == dry_code
+    assert report1["collections"] == report2["collections"]
+    assert "bill_number_readiness" in report1
     assert await db.societies.find_one({"code": dry_code}) is None
+
+
+async def test_integration_cross_society_same_month_bill_number_and_within_society_uniqueness(mongo_test_db):
+    db, _, run_tag, tracked = mongo_test_db
+    soc_a = ObjectId()
+    soc_b = ObjectId()
+    flat_a = ObjectId()
+    flat_b = ObjectId()
+    flat_a2 = ObjectId()
+    syn_year = _unique_synthetic_year(run_tag)
+    now = datetime.now(timezone.utc)
+
+    tracked.setdefault("societies", []).extend([soc_a, soc_b])
+    tracked["flats"].extend([flat_a, flat_b, flat_a2])
+    tracked["counters"].extend([
+        f"{soc_a}:bill_{syn_year}_07",
+        f"{soc_b}:bill_{syn_year}_07",
+    ])
+
+    await db.societies.insert_many([
+        {"_id": soc_a, "code": f"BNA-{run_tag}", "name": "BillNum Soc A", "financial_year_start": "04-01", "status": "Active", "created_at": now, "updated_at": now},
+        {"_id": soc_b, "code": f"BNB-{run_tag}", "name": "BillNum Soc B", "financial_year_start": "04-01", "status": "Active", "created_at": now, "updated_at": now},
+    ])
+    await db.flats.insert_many([
+        {"_id": flat_a, "society_id": soc_a, "flat_number": f"BA1-{run_tag}", "status": "occupied", "created_at": now},
+        {"_id": flat_a2, "society_id": soc_a, "flat_number": f"BA2-{run_tag}", "status": "occupied", "created_at": now},
+        {"_id": flat_b, "society_id": soc_b, "flat_number": f"BB1-{run_tag}", "status": "occupied", "created_at": now},
+    ])
+
+    # Both societies generate bills in the same year & month -> both get seq=1 and identical bill_number
+    bill_a = await generate_bill(
+        db,
+        BillGenerateRequest(
+            flat_id=str(flat_a),
+            period_year=syn_year,
+            period_month=7,
+            bill_date=date(syn_year, 7, 1),
+            previous_outstanding_principal=Decimal("0.00"),
+            line_items=[ChargeLineItem(code="maintenance", description="Maintenance", amount=Decimal("500.00"))],
+        ),
+        society_id=soc_a,
+    )
+    bill_b = await generate_bill(
+        db,
+        BillGenerateRequest(
+            flat_id=str(flat_b),
+            period_year=syn_year,
+            period_month=7,
+            bill_date=date(syn_year, 7, 1),
+            previous_outstanding_principal=Decimal("0.00"),
+            line_items=[ChargeLineItem(code="maintenance", description="Maintenance", amount=Decimal("600.00"))],
+        ),
+        society_id=soc_b,
+    )
+    tracked["bills"].extend([bill_a["_id"], bill_b["_id"]])
+    assert bill_a["bill_number"] == bill_b["bill_number"]
+
+    # Duplicate bill_number within the same society must still be rejected
+    with pytest.raises(DuplicateKeyError):
+        await db.bills.insert_one({
+            "society_id": soc_a,
+            "bill_number": bill_a["bill_number"],
+            "flat_id": flat_a2,
+            "period_year": syn_year,
+            "period_month": 8,
+        })
+
+    # Readiness check detects a bill missing society_id without modifying it
+    legacy_bill_id = ObjectId()
+    tracked["bills"].append(legacy_bill_id)
+    await db.bills.insert_one({
+        "_id": legacy_bill_id,
+        "bill_number": f"LEG-{run_tag}",
+        "flat_id": flat_a2,
+        "period_year": syn_year,
+        "period_month": 9,
+    })
+    readiness = await check_bill_number_index_readiness(db)
+    assert readiness["missing_society_id_count"] >= 1
+    assert any(r["id"] == str(legacy_bill_id) for r in readiness["missing_society_id_records"])
+    assert readiness["safe_to_replace_index"] is False
+
+    await _cleanup_bill_artifacts(db, tracked, bill_a["_id"], soc_a)
+    await _cleanup_bill_artifacts(db, tracked, bill_b["_id"], soc_b)

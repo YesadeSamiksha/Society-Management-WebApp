@@ -47,11 +47,15 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
         IndexModel([("society_id", ASCENDING), ("flat_id", ASCENDING), ("is_active", ASCENDING)], name="idx_society_resident_flat"),
     ])
     await db.bills.create_indexes([
-        IndexModel([("bill_number", ASCENDING)], unique=True),
         IndexModel([("flat_id", ASCENDING), ("period_year", ASCENDING), ("period_month", ASCENDING)], unique=True),
         IndexModel([("distribution_status", ASCENDING), ("due_date", ASCENDING)]),
         IndexModel([("flat_id", ASCENDING), ("status", ASCENDING)]),
-        IndexModel([("society_id", ASCENDING), ("bill_number", ASCENDING)], name="idx_society_bill_number"),
+        IndexModel(
+            [("society_id", ASCENDING), ("bill_number", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"society_id": {"$type": "objectId"}},
+            name="uniq_society_bill_number",
+        ),
         IndexModel([("society_id", ASCENDING), ("status", ASCENDING), ("due_date", ASCENDING)], name="idx_society_bill_status_due"),
     ])
     await db.bill_distributions.create_indexes([

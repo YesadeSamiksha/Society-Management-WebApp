@@ -14,8 +14,8 @@
 
 | Command | Scope | Result |
 |---|---|---|
-| `backend\.venv\Scripts\python.exe -m pytest backend/tests --ignore=backend/tests/integration -q` | Complete non-integration backend unit suite (auth, security, Excel, reconciliation, Phase 4.2/4.2.1/4.2.2, Phase 4.3A/4.3B/4.3C) | **PASS** — **101 passed** in 21.55s |
-| `$env:RUN_MONGO_INTEGRATION="1"; $env:MONGODB_URI="mongodb://127.0.0.1:27018/?replicaSet=rs0"; backend\.venv\Scripts\python.exe -m pytest backend/tests/integration -v` | Isolated `society_management_test` integration suite on `rs0` (5 existing tests in `test_mongo_integration.py` + 5 Phase 4.3D tests in `test_phase43d_tenancy_ledger_integration.py`) | **PASS** — **10 passed** in 3.62s |
+| `backend\.venv\Scripts\python.exe -m pytest backend/tests --ignore=backend/tests/integration -q` | Complete non-integration backend unit suite (auth, security, Excel, reconciliation, Phase 4.2/4.2.1/4.2.2, Phase 4.3A/4.3B/4.3C, Phase 4.3D.2) | **PASS** — **103 passed** in 20.12s |
+| `$env:RUN_MONGO_INTEGRATION="1"; $env:MONGODB_URI="mongodb://127.0.0.1:27018/?replicaSet=rs0"; backend\.venv\Scripts\python.exe -m pytest backend/tests/integration -v` | Isolated `society_management_test` integration suite on `rs0` (5 existing tests in `test_mongo_integration.py` + 6 Phase 4.3D/4.3D.2 tests in `test_phase43d_tenancy_ledger_integration.py`) | **PASS** — **11 passed** in 3.13s |
 | `git status --short frontend` | Frontend isolation check | **PASS** — Clean (zero frontend files modified) |
 
 ---
@@ -48,9 +48,8 @@
 
 ## 5. Findings & Remaining Limitations
 
-1. **Legacy Global `bill_number_1` Index vs. Multi-Society Bill Numbering (Important Pre-Production Note):**
-   - `backend/app/db/indexes.py` retains the legacy global unique index `bill_number_1` on `bills` (pending explicit `m001` `drop_legacy_global_indexes(..., dry_run=False, approved=True)`), while `billing_service.generate_bill` uses a society-scoped counter (`{society_id}:bill_{year}_{month:02d}`) and formats `bill_number` as `{YY}{MM}{seq:03d}` without a society prefix.
-   - As observed during integration testing, two societies generating their first bill in the **same** `period_year` and `period_month` both receive `seq=1` and identical `bill_number`, which collides on `bill_number_1` until `bill_number_1` is replaced by `(society_id, bill_number)` (or `bill_number` includes a society-specific prefix).
+1. **Legacy Global `bill_number_1` Index (`RESOLVED IN CODEBASE — Phase 4.3D.2`):**
+   - Replaced global `bill_number_1` in `backend/app/db/indexes.py` with society-scoped `uniq_society_bill_number` (`(society_id, bill_number)`, `unique=True`, `partialFilterExpression={"society_id": {"$type": "objectId"}}`) and added `check_bill_number_index_readiness(db)` to `m001_multi_society_foundation.py`. See `docs/backend-architecture/phase-4.3D.2-bill-number-remediation.md`. For pre-existing databases, dropping `bill_number_1` remains gated behind `drop_legacy_global_indexes(db, dry_run=False, approved=True)`.
 2. **Ledger Unique Key Granularity:**
    - `uniq_ledger_society_source_entry` (`society_id`, `source_type`, `source_id`, `entry_type`) assumes 1 ledger row per `(source_id, entry_type)`. Future multi-line postings from one source will require a `line_index` field.
 

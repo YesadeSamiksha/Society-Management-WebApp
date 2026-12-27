@@ -149,12 +149,86 @@ async def run_m001_migration(
                 "updated_at": c.get("updated_at", now),
             })
 
-    # 5. Ensure compound society_id indexes (never drops legacy indexes)
+    # 5. Check bill-number index readiness (read-only)
+    report["bill_number_readiness"] = await check_bill_number_index_readiness(db)
+
+    # 6. Ensure compound society_id indexes (never drops legacy indexes)
     if not dry_run:
         await ensure_indexes(db)
         report["indexes_ensured"] = True
 
     return report
+
+
+async def check_bill_number_index_readiness(db: AsyncDatabase) -> Dict[str, Any]:
+    """
+    Read-only safety check before replacing bills.bill_number_1 with uniq_society_bill_number.
+    Detects bills missing society_id and duplicate (society_id, bill_number) pairs without
+    modifying or deleting any records.
+    """
+    missing_docs = await db.bills.find(
+        {"society_id": {"$exists": False}},
+        {"_id": 1, "bill_number": 1},
+    ).to_list(length=5000)
+    missing_records = [
+        {"id": str(d["_id"]), "bill_number": d.get("bill_number")}
+        for d in missing_docs
+    ]
+
+    if hasattr(db.bills, "aggregate"):
+        import inspect
+        dup_pipeline = [
+            {"$match": {"society_id": {"$exists": True}}},
+            {
+                "$group": {
+                    "_id": {"society_id": "$society_id", "bill_number": "$bill_number"},
+                    "bill_ids": {"$push": "$_id"},
+                    "count": {"$sum": 1},
+                }
+            },
+            {"$match": {"count": {"$gt": 1}}},
+        ]
+        agg_cursor = db.bills.aggregate(dup_pipeline)
+        if inspect.isawaitable(agg_cursor):
+            agg_cursor = await agg_cursor
+        dup_groups = await agg_cursor.to_list(length=1000)
+    else:
+        scoped_docs = await db.bills.find(
+            {"society_id": {"$exists": True}},
+            {"_id": 1, "society_id": 1, "bill_number": 1},
+        ).to_list(length=10000)
+        grouped: Dict[tuple, List[ObjectId]] = {}
+        for d in scoped_docs:
+            grouped.setdefault((d.get("society_id"), d.get("bill_number")), []).append(d["_id"])
+        dup_groups = [
+            {
+                "_id": {"society_id": k[0], "bill_number": k[1]},
+                "bill_ids": ids,
+                "count": len(ids),
+            }
+            for k, ids in grouped.items()
+            if len(ids) > 1
+        ]
+    duplicate_records = [
+        {
+            "society_id": str(g["_id"]["society_id"]) if g["_id"].get("society_id") is not None else None,
+            "bill_number": g["_id"].get("bill_number"),
+            "count": g["count"],
+            "bill_ids": [str(bid) for bid in g["bill_ids"]],
+        }
+        for g in dup_groups
+    ]
+
+    existing_indexes = await db.bills.index_information()
+    return {
+        "missing_society_id_count": len(missing_records),
+        "missing_society_id_records": missing_records,
+        "duplicate_count": len(duplicate_records),
+        "duplicate_records": duplicate_records,
+        "legacy_global_index_present": "bill_number_1" in existing_indexes,
+        "society_unique_index_present": "uniq_society_bill_number" in existing_indexes,
+        "safe_to_replace_index": len(missing_records) == 0 and len(duplicate_records) == 0,
+    }
 
 
 async def drop_legacy_global_indexes(
@@ -166,6 +240,16 @@ async def drop_legacy_global_indexes(
     """Explicitly gated step to drop legacy single-society unique indexes after backfill verification."""
     if not dry_run and not approved:
         raise RuntimeError("Refusing to drop legacy global indexes without approved=True.")
+    bill_number_readiness = await check_bill_number_index_readiness(db)
+    if (
+        not dry_run
+        and approved
+        and bill_number_readiness["legacy_global_index_present"]
+        and not bill_number_readiness["safe_to_replace_index"]
+    ):
+        raise RuntimeError(
+            "Refusing to drop bills.bill_number_1: missing society_id or duplicate (society_id, bill_number) records detected."
+        )
     dropped: List[str] = []
     skipped: List[str] = []
     for col_name, idx_names in LEGACY_GLOBAL_INDEXES.items():
@@ -178,7 +262,13 @@ async def drop_legacy_global_indexes(
                 dropped.append(f"{col_name}.{idx_name}")
             else:
                 skipped.append(f"{col_name}.{idx_name}")
-    return {"dry_run": dry_run, "approved": approved, "dropped": dropped, "skipped": skipped}
+    return {
+        "dry_run": dry_run,
+        "approved": approved,
+        "dropped": dropped,
+        "skipped": skipped,
+        "bill_number_readiness": bill_number_readiness,
+    }
 
 
 def _main() -> None:
