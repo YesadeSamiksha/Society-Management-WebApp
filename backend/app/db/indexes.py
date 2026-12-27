@@ -1,5 +1,12 @@
+import inspect
 from pymongo import ASCENDING, IndexModel
 from pymongo.asynchronous.database import AsyncDatabase
+
+
+async def _create_indexes(collection, models) -> None:
+    res = collection.create_indexes(models)
+    if inspect.isawaitable(res):
+        await res
 
 
 async def ensure_indexes(db: AsyncDatabase) -> None:
@@ -162,4 +169,54 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
             partialFilterExpression={"entry_type": "reversal"},
             name="uniq_credit_reversal_target",
         ),
+    ])
+    await _create_indexes(db.chart_of_accounts, [
+        IndexModel([("society_id", ASCENDING), ("code", ASCENDING)], unique=True, name="uniq_coa_society_code"),
+        IndexModel([("society_id", ASCENDING), ("parent_account_id", ASCENDING), ("is_active", ASCENDING)], name="idx_coa_society_parent_active"),
+        IndexModel([("society_id", ASCENDING), ("account_group", ASCENDING), ("is_active", ASCENDING)], name="idx_coa_society_group_active"),
+    ])
+    await _create_indexes(db.accounting_periods, [
+        IndexModel([("society_id", ASCENDING), ("financial_year", ASCENDING)], unique=True, name="uniq_acc_period_society_fy"),
+        IndexModel([("society_id", ASCENDING), ("start_date", ASCENDING), ("end_date", ASCENDING), ("status", ASCENDING)], name="idx_acc_period_society_dates_status"),
+    ])
+    await _create_indexes(db.society_accounting_configs, [
+        IndexModel([("society_id", ASCENDING)], unique=True, name="uniq_acc_cfg_society"),
+    ])
+    await _create_indexes(db.society_accounting_mappings, [
+        IndexModel([("society_id", ASCENDING), ("event_key", ASCENDING)], unique=True, name="uniq_acc_map_society_event"),
+    ])
+    await _create_indexes(db.bank_accounts, [
+        IndexModel([("society_id", ASCENDING), ("account_display_name", ASCENDING)], unique=True, name="uniq_bank_acc_society_name"),
+        IndexModel([("society_id", ASCENDING), ("is_active", ASCENDING), ("is_primary", ASCENDING)], name="idx_bank_acc_society_active"),
+    ])
+    await _create_indexes(db.opening_balance_drafts, [
+        IndexModel([("society_id", ASCENDING), ("idempotency_key", ASCENDING)], unique=True, name="uniq_ob_draft_society_idempotency"),
+        IndexModel([("society_id", ASCENDING), ("status", ASCENDING), ("go_live_date", ASCENDING)], name="idx_ob_draft_society_status"),
+        IndexModel([("society_id", ASCENDING), ("journal_entry_id", ASCENDING)], name="idx_ob_draft_society_je"),
+    ])
+    await _create_indexes(db.journal_entries, [
+        IndexModel(
+            [("society_id", ASCENDING), ("financial_year", ASCENDING), ("voucher_no", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"voucher_no": {"$type": "string"}},
+            name="uniq_je_society_fy_voucher",
+        ),
+        IndexModel(
+            [("society_id", ASCENDING), ("idempotency_key", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"idempotency_key": {"$type": "string"}},
+            name="uniq_je_society_idempotency",
+        ),
+        IndexModel(
+            [("society_id", ASCENDING), ("source_module", ASCENDING), ("source_id", ASCENDING), ("voucher_type", ASCENDING)],
+            unique=True,
+            partialFilterExpression={"source_id": {"$type": "objectId"}},
+            name="uniq_je_society_source",
+        ),
+        IndexModel([("society_id", ASCENDING), ("status", ASCENDING), ("journal_date", ASCENDING)], name="idx_je_society_status_date"),
+    ])
+    await _create_indexes(db.accounting_transactions, [
+        IndexModel([("society_id", ASCENDING), ("journal_entry_id", ASCENDING)], name="idx_acc_tx_society_je"),
+        IndexModel([("society_id", ASCENDING), ("account_id", ASCENDING), ("entry_date", ASCENDING)], name="idx_acc_tx_society_acc_date"),
+        IndexModel([("society_id", ASCENDING), ("financial_year", ASCENDING), ("account_id", ASCENDING)], name="idx_acc_tx_society_fy_acc"),
     ])
