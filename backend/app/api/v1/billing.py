@@ -4,9 +4,11 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pymongo.errors import DuplicateKeyError
 
-from app.core.security import get_current_admin
+from app.core.rbac import AuthContext
+from app.core.security import assert_resident_flat_access, require_permission
 from app.db.client import get_db
 from app.db.decimal_utils import round_currency, to_decimal
+from app.db.tenant import tenant_query
 from app.schemas.billing import (
     BillDistributionRequest,
     BillGenerateRequest,
@@ -21,7 +23,7 @@ from app.services.billing_service import (
 )
 from app.services.document_service import DocumentTemplateNotFoundError
 
-router = APIRouter(prefix="/billing", tags=["billing"], dependencies=[Depends(get_current_admin)])
+router = APIRouter(prefix="/billing", tags=["billing"])
 
 
 def _serialize_bill(
@@ -87,9 +89,12 @@ async def list_bills(
     period_year: int | None = None,
     period_month: int | None = None,
     search: str | None = None,
+    auth: AuthContext = Depends(require_permission("billing:read")),
 ):
     db = get_db()
-    query: dict = {}
+    query: dict = tenant_query(auth.society_id)
+    if auth.is_resident:
+        query["flat_id"] = {"$in": list(auth.flat_ids)}
     if distribution_status:
         query["distribution_status"] = distribution_status
     if status:
@@ -100,8 +105,8 @@ async def list_bills(
         query["period_month"] = period_month
 
     docs = await db.bills.find(query).sort("generated_at", -1).to_list(length=1000)
-    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=500)}
-    residents_by_id = {r["_id"]: r for r in await db.residents.find().to_list(length=1000)}
+    flats_by_id = {f["_id"]: f for f in await db.flats.find(tenant_query(auth.society_id)).to_list(length=500)}
+    residents_by_id = {r["_id"]: r for r in await db.residents.find(tenant_query(auth.society_id)).to_list(length=1000)}
 
     q = search.strip().lower() if search and search.strip() else None
     results = []
@@ -122,10 +127,13 @@ async def list_bills(
 
 
 @router.post("/bills", status_code=201)
-async def create_bill(payload: BillGenerateRequest):
+async def create_bill(
+    payload: BillGenerateRequest,
+    auth: AuthContext = Depends(require_permission("billing:write")),
+):
     db = get_db()
     try:
-        doc = await generate_bill(db, payload)
+        doc = await generate_bill(db, payload, society_id=auth.society_id)
     except DuplicateKeyError:
         raise HTTPException(status_code=409, detail="Bill already exists for this flat and billing period.")
     except ValueError as exc:
@@ -134,19 +142,30 @@ async def create_bill(payload: BillGenerateRequest):
 
 
 @router.post("/bills/bulk-generate", status_code=201)
-async def bulk_create_bills(payload: BulkBillGenerateRequest):
+async def bulk_create_bills(
+    payload: BulkBillGenerateRequest,
+    auth: AuthContext = Depends(require_permission("billing:write")),
+):
     db = get_db()
-    return await bulk_generate_bills(db, payload)
+    return await bulk_generate_bills(db, payload, society_id=auth.society_id)
 
 
 @router.get("/bills/{bill_id}/download")
 async def download_bill_document(
     bill_id: str,
     format: Literal["docx"] = Query(default="docx"),
+    auth: AuthContext = Depends(require_permission("billing:read")),
 ):
     db = get_db()
+    if ObjectId.is_valid(bill_id):
+        bill_doc = await db.bills.find_one(tenant_query(auth.society_id, {"_id": ObjectId(bill_id)}))
+        if not bill_doc:
+            raise HTTPException(status_code=404, detail="Bill not found.")
+        assert_resident_flat_access(auth, bill_doc["flat_id"])
     try:
-        content, filename = await render_and_store_bill_document(db, bill_id, fmt=format)
+        content, filename = await render_and_store_bill_document(
+            db, bill_id, fmt=format, society_id=auth.society_id
+        )
     except DocumentTemplateNotFoundError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
     except ValueError as exc:
@@ -160,32 +179,46 @@ async def download_bill_document(
 
 
 @router.post("/distributions")
-async def distribute_bills(payload: BillDistributionRequest):
+async def distribute_bills(
+    payload: BillDistributionRequest,
+    auth: AuthContext = Depends(require_permission("billing:write")),
+):
     db = get_db()
     try:
-        count = await record_bill_distributions(db, payload)
+        count = await record_bill_distributions(db, payload, society_id=auth.society_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"distributed_count": count, "distribution_date": payload.distribution_date.isoformat()}
 
 
 @router.post("/interest/accrue")
-async def accrue_interest(as_of_date: date):
+async def accrue_interest(
+    as_of_date: date,
+    auth: AuthContext = Depends(require_permission("billing:write")),
+):
     db = get_db()
-    return await accrue_interest_as_of(db, as_of_date)
+    return await accrue_interest_as_of(db, as_of_date, society_id=auth.society_id)
 
 
 @router.get("/interest/ledger")
-async def list_interest_ledger(flat_id: str | None = None, bill_id: str | None = None):
+async def list_interest_ledger(
+    flat_id: str | None = None,
+    bill_id: str | None = None,
+    auth: AuthContext = Depends(require_permission("billing:read")),
+):
     db = get_db()
-    query = {}
+    query = tenant_query(auth.society_id)
+    if auth.is_resident:
+        query["flat_id"] = {"$in": list(auth.flat_ids)}
     if flat_id and ObjectId.is_valid(flat_id):
-        query["flat_id"] = ObjectId(flat_id)
+        fid = ObjectId(flat_id)
+        assert_resident_flat_access(auth, fid)
+        query["flat_id"] = fid
     if bill_id and ObjectId.is_valid(bill_id):
         query["bill_id"] = ObjectId(bill_id)
     docs = await db.interest_ledger.find(query).sort("posted_at", -1).to_list(length=1000)
-    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=500)}
-    bills_by_id = {b["_id"]: b for b in await db.bills.find().to_list(length=2000)}
+    flats_by_id = {f["_id"]: f for f in await db.flats.find(tenant_query(auth.society_id)).to_list(length=500)}
+    bills_by_id = {b["_id"]: b for b in await db.bills.find(tenant_query(auth.society_id)).to_list(length=2000)}
 
     results = []
     for d in docs:

@@ -9,6 +9,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from app.db.client import get_client
 from app.db.decimal_utils import round_currency, to_decimal, to_decimal128
+from app.db.tenant import tenant_query
 from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.payment import CreditApplicationRequest, CreditReversalRequest
 from app.services.audit_service import write_audit_log
@@ -31,19 +32,25 @@ def _compute_eligible_outstanding(bill: dict) -> Decimal:
     return max(Decimal("0.00"), round_currency(rem_p + rem_i + unpaid_c - applied_credit))
 
 
-async def list_advance_credit_bills(db: AsyncDatabase) -> List[Dict[str, Any]]:
+async def list_advance_credit_bills(
+    db: AsyncDatabase,
+    society_id: ObjectId | None = None,
+) -> List[Dict[str, Any]]:
     """Return bills with historical advance credits or flagged negative historical interest."""
     bills = await db.bills.find(
-        {
-            "$or": [
-                {"record_type": "HISTORICAL_ADVANCE_CREDIT"},
-                {"negative_interest_review_required": True},
-            ]
-        }
+        tenant_query(
+            society_id,
+            {
+                "$or": [
+                    {"record_type": "HISTORICAL_ADVANCE_CREDIT"},
+                    {"negative_interest_review_required": True},
+                ]
+            },
+        )
     ).to_list(length=1000)
 
-    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=500)}
-    residents_by_id = {r["_id"]: r for r in await db.residents.find().to_list(length=1000)}
+    flats_by_id = {f["_id"]: f for f in await db.flats.find(tenant_query(society_id)).to_list(length=500)}
+    residents_by_id = {r["_id"]: r for r in await db.residents.find(tenant_query(society_id)).to_list(length=1000)}
 
     results: List[Dict[str, Any]] = []
     for b in bills:
@@ -117,6 +124,7 @@ async def apply_advance_credit(
     bill_id: str,
     req: CreditApplicationRequest,
     actor: str = "admin",
+    society_id: ObjectId | None = None,
 ) -> Dict[str, Any]:
     """
     Atomically apply an admin-approved portion of a bill's remaining advance credit
@@ -127,7 +135,9 @@ async def apply_advance_credit(
     bill_oid = ObjectId(bill_id)
     req_hash = _hash_credit_op("apply_credit", bill_id, req.model_dump(mode="json", exclude={"idempotency_key"}))
 
-    existing_tx = await db.credit_transactions.find_one({"idempotency_key": req.idempotency_key})
+    existing_tx = await db.credit_transactions.find_one(
+        tenant_query(society_id, {"idempotency_key": req.idempotency_key})
+    )
     if existing_tx is not None:
         if existing_tx.get("request_hash") == req_hash:
             return existing_tx.get("response_snapshot", {"id": str(existing_tx["_id"])})
@@ -136,13 +146,15 @@ async def apply_advance_credit(
     client = get_client()
 
     async def _tx(session: AsyncClientSession) -> Dict[str, Any]:
-        dup = await db.credit_transactions.find_one({"idempotency_key": req.idempotency_key}, session=session)
+        dup = await db.credit_transactions.find_one(
+            tenant_query(society_id, {"idempotency_key": req.idempotency_key}), session=session
+        )
         if dup is not None:
             if dup.get("request_hash") == req_hash:
                 return dup.get("response_snapshot", {"id": str(dup["_id"])})
             raise IdempotencyConflictError("Idempotency key reused with a different payload.")
 
-        bill = await db.bills.find_one({"_id": bill_oid}, session=session)
+        bill = await db.bills.find_one(tenant_query(society_id, {"_id": bill_oid}), session=session)
         if not bill:
             raise ValueError("Bill not found.")
 
@@ -210,22 +222,23 @@ async def apply_advance_credit(
             "balance_due": str(new_balance_due) if new_balance_due is not None else None,
             "status": new_status,
         }
-        await db.credit_transactions.insert_one(
-            {
-                "_id": tx_oid,
-                "bill_id": bill_oid,
-                "flat_id": bill["flat_id"],
-                "entry_type": "application",
-                "amount": to_decimal128(apply_amt),
-                "reason": req.reason,
-                "approved_by": actor,
-                "idempotency_key": req.idempotency_key,
-                "request_hash": req_hash,
-                "response_snapshot": snapshot,
-                "created_at": now_utc,
-            },
-            session=session,
-        )
+        eff_society_id = society_id if society_id is not None else bill.get("society_id")
+        tx_doc = {
+            "_id": tx_oid,
+            "bill_id": bill_oid,
+            "flat_id": bill["flat_id"],
+            "entry_type": "application",
+            "amount": to_decimal128(apply_amt),
+            "reason": req.reason,
+            "approved_by": actor,
+            "idempotency_key": req.idempotency_key,
+            "request_hash": req_hash,
+            "response_snapshot": snapshot,
+            "created_at": now_utc,
+        }
+        if eff_society_id is not None:
+            tx_doc["society_id"] = eff_society_id
+        await db.credit_transactions.insert_one(tx_doc, session=session)
 
         await write_audit_log(
             db,
@@ -242,6 +255,7 @@ async def apply_advance_credit(
             },
             actor=actor,
             session=session,
+            society_id=eff_society_id,
         )
         return snapshot
 
@@ -253,6 +267,7 @@ async def reverse_advance_credit(
     tx_id: str,
     req: CreditReversalRequest,
     actor: str = "admin",
+    society_id: ObjectId | None = None,
 ) -> Dict[str, Any]:
     """
     Reverse a prior credit application through a separate immutable reversal entry,
@@ -263,7 +278,9 @@ async def reverse_advance_credit(
     orig_tx_oid = ObjectId(tx_id)
     req_hash = _hash_credit_op("reverse_credit", tx_id, req.model_dump(mode="json", exclude={"idempotency_key"}))
 
-    existing_op = await db.credit_transactions.find_one({"idempotency_key": req.idempotency_key})
+    existing_op = await db.credit_transactions.find_one(
+        tenant_query(society_id, {"idempotency_key": req.idempotency_key})
+    )
     if existing_op is not None:
         if existing_op.get("request_hash") == req_hash:
             return existing_op.get("response_snapshot", {"id": str(existing_op["_id"])})
@@ -272,13 +289,18 @@ async def reverse_advance_credit(
     client = get_client()
 
     async def _tx(session: AsyncClientSession) -> Dict[str, Any]:
-        dup = await db.credit_transactions.find_one({"idempotency_key": req.idempotency_key}, session=session)
+        dup = await db.credit_transactions.find_one(
+            tenant_query(society_id, {"idempotency_key": req.idempotency_key}), session=session
+        )
         if dup is not None:
             if dup.get("request_hash") == req_hash:
                 return dup.get("response_snapshot", {"id": str(dup["_id"])})
             raise IdempotencyConflictError("Idempotency key reused with a different payload.")
 
-        orig_tx = await db.credit_transactions.find_one({"_id": orig_tx_oid}, session=session)
+        orig_tx = await db.credit_transactions.find_one(
+            tenant_query(society_id, {"_id": orig_tx_oid}),
+            session=session,
+        )
         if not orig_tx or orig_tx.get("entry_type") != "application":
             raise ValueError("Credit application transaction not found.")
 
@@ -354,23 +376,24 @@ async def reverse_advance_credit(
             "balance_due": str(new_balance_due) if new_balance_due is not None else None,
             "status": new_status,
         }
-        await db.credit_transactions.insert_one(
-            {
-                "_id": rev_oid,
-                "bill_id": bill["_id"],
-                "flat_id": bill["flat_id"],
-                "entry_type": "reversal",
-                "reverses_transaction_id": orig_tx_oid,
-                "amount": to_decimal128(rev_amt),
-                "reason": req.reason,
-                "approved_by": actor,
-                "idempotency_key": req.idempotency_key,
-                "request_hash": req_hash,
-                "response_snapshot": snapshot,
-                "created_at": now_utc,
-            },
-            session=session,
-        )
+        eff_society_id = society_id if society_id is not None else bill.get("society_id")
+        rev_doc = {
+            "_id": rev_oid,
+            "bill_id": bill["_id"],
+            "flat_id": bill["flat_id"],
+            "entry_type": "reversal",
+            "reverses_transaction_id": orig_tx_oid,
+            "amount": to_decimal128(rev_amt),
+            "reason": req.reason,
+            "approved_by": actor,
+            "idempotency_key": req.idempotency_key,
+            "request_hash": req_hash,
+            "response_snapshot": snapshot,
+            "created_at": now_utc,
+        }
+        if eff_society_id is not None:
+            rev_doc["society_id"] = eff_society_id
+        await db.credit_transactions.insert_one(rev_doc, session=session)
 
         await write_audit_log(
             db,
@@ -388,6 +411,7 @@ async def reverse_advance_credit(
             },
             actor=actor,
             session=session,
+            society_id=eff_society_id,
         )
         return snapshot
 

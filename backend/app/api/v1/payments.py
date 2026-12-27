@@ -2,9 +2,11 @@ from typing import Literal
 from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
-from app.core.security import get_current_admin
+from app.core.rbac import AuthContext
+from app.core.security import assert_resident_flat_access, require_permission
 from app.db.client import get_db
 from app.db.decimal_utils import round_currency, to_decimal
+from app.db.tenant import tenant_query
 from app.schemas.payment import PaymentCreateRequest, PaymentReversalRequest
 from app.services.payment_service import (
     IdempotencyConflictError,
@@ -13,7 +15,7 @@ from app.services.payment_service import (
     reverse_payment,
 )
 
-router = APIRouter(prefix="/payments", tags=["payments"], dependencies=[Depends(get_current_admin)])
+router = APIRouter(prefix="/payments", tags=["payments"])
 
 
 @router.get("")
@@ -21,22 +23,25 @@ async def list_payments(
     search: str | None = None,
     payment_mode: str | None = None,
     entry_type: str | None = None,
+    auth: AuthContext = Depends(require_permission("payments:read")),
 ):
     db = get_db()
-    query: dict = {}
+    query: dict = tenant_query(auth.society_id)
+    if auth.is_resident:
+        query["flat_id"] = {"$in": list(auth.flat_ids)}
     if payment_mode:
         query["payment_mode"] = payment_mode
     if entry_type:
         query["entry_type"] = entry_type
 
     docs = await db.payments.find(query).sort("effective_payment_date", -1).to_list(length=1000)
-    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=500)}
-    bills_by_id = {b["_id"]: b for b in await db.bills.find().to_list(length=2000)}
-    residents_by_id = {r["_id"]: r for r in await db.residents.find().to_list(length=1000)}
+    flats_by_id = {f["_id"]: f for f in await db.flats.find(tenant_query(auth.society_id)).to_list(length=500)}
+    bills_by_id = {b["_id"]: b for b in await db.bills.find(tenant_query(auth.society_id)).to_list(length=2000)}
+    residents_by_id = {r["_id"]: r for r in await db.residents.find(tenant_query(auth.society_id)).to_list(length=1000)}
 
     reversed_ids = {
         d["reverses_payment_id"]
-        for d in await db.payments.find({"entry_type": "reversal"}).to_list(length=1000)
+        for d in await db.payments.find(tenant_query(auth.society_id, {"entry_type": "reversal"})).to_list(length=1000)
         if d.get("reverses_payment_id")
     }
 
@@ -92,14 +97,18 @@ async def list_payments(
 
 
 @router.get("/{payment_id}")
-async def get_payment_detail(payment_id: str):
+async def get_payment_detail(
+    payment_id: str,
+    auth: AuthContext = Depends(require_permission("payments:read")),
+):
     db = get_db()
     if not ObjectId.is_valid(payment_id):
         raise HTTPException(status_code=404, detail="Payment not found.")
     pay_oid = ObjectId(payment_id)
-    d = await db.payments.find_one({"_id": pay_oid})
+    d = await db.payments.find_one(tenant_query(auth.society_id, {"_id": pay_oid}))
     if not d:
         raise HTTPException(status_code=404, detail="Payment not found.")
+    assert_resident_flat_access(auth, d["flat_id"])
 
     flat = await db.flats.find_one({"_id": d["flat_id"]}) or {}
     bill = await db.bills.find_one({"_id": d["bill_id"]}) or {}
@@ -157,10 +166,13 @@ async def get_payment_detail(payment_id: str):
 
 
 @router.post("", status_code=201)
-async def create_payment(payload: PaymentCreateRequest, admin_user: str = Depends(get_current_admin)):
+async def create_payment(
+    payload: PaymentCreateRequest,
+    auth: AuthContext = Depends(require_permission("payments:write")),
+):
     db = get_db()
     try:
-        doc = await record_payment(db, payload, actor=admin_user)
+        doc = await record_payment(db, payload, actor=auth.username, society_id=auth.society_id)
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
@@ -179,11 +191,11 @@ async def create_payment(payload: PaymentCreateRequest, admin_user: str = Depend
 async def reverse_existing_payment(
     payment_id: str,
     payload: PaymentReversalRequest,
-    admin_user: str = Depends(get_current_admin),
+    auth: AuthContext = Depends(require_permission("payments:reverse")),
 ):
     db = get_db()
     try:
-        doc = await reverse_payment(db, payment_id, payload, actor=admin_user)
+        doc = await reverse_payment(db, payment_id, payload, actor=auth.username, society_id=auth.society_id)
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except ValueError as exc:
@@ -202,10 +214,18 @@ async def reverse_existing_payment(
 async def download_receipt_document(
     payment_id: str,
     format: Literal["docx"] = Query(default="docx"),
+    auth: AuthContext = Depends(require_permission("payments:read")),
 ):
     db = get_db()
+    if ObjectId.is_valid(payment_id):
+        pay_doc = await db.payments.find_one(tenant_query(auth.society_id, {"_id": ObjectId(payment_id)}))
+        if not pay_doc:
+            raise HTTPException(status_code=404, detail="Payment not found.")
+        assert_resident_flat_access(auth, pay_doc["flat_id"])
     try:
-        content, filename = await render_and_store_receipt_document(db, payment_id, fmt=format)
+        content, filename = await render_and_store_receipt_document(
+            db, payment_id, fmt=format, society_id=auth.society_id
+        )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 

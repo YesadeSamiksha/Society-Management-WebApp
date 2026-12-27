@@ -3,26 +3,31 @@ from bson import ObjectId
 from fastapi import APIRouter, Depends, HTTPException
 from pymongo.errors import DuplicateKeyError
 
-from app.core.security import get_current_admin
+from app.core.rbac import AuthContext
+from app.core.security import require_permission
 from app.db.client import get_db
 from app.db.decimal_utils import to_decimal, to_decimal128
+from app.db.tenant import tenant_query
 from app.schemas.resident import FlatCreate, FlatUpdate, ResidentCreate, ResidentUpdate
 from app.services.audit_service import write_audit_log
 
-router = APIRouter(tags=["flats-residents"], dependencies=[Depends(get_current_admin)])
+router = APIRouter(tags=["flats-residents"])
 
 
-async def _flat_has_history(db, flat_oid: ObjectId) -> tuple[int, int]:
-    bills_count = await db.bills.count_documents({"flat_id": flat_oid})
-    payments_count = await db.payments.count_documents({"flat_id": flat_oid})
+async def _flat_has_history(db, flat_oid: ObjectId, society_id=None) -> tuple[int, int]:
+    bills_count = await db.bills.count_documents(tenant_query(society_id, {"flat_id": flat_oid}))
+    payments_count = await db.payments.count_documents(tenant_query(society_id, {"flat_id": flat_oid}))
     return bills_count, payments_count
 
 
 @router.get("/flats")
-async def list_flats(search: str | None = None):
+async def list_flats(
+    search: str | None = None,
+    auth: AuthContext = Depends(require_permission("flats:read")),
+):
     db = get_db()
-    docs = await db.flats.find().sort("flat_number", 1).to_list(length=500)
-    residents = await db.residents.find({"is_active": True}).to_list(length=1000)
+    docs = await db.flats.find(tenant_query(auth.society_id)).sort("flat_number", 1).to_list(length=500)
+    residents = await db.residents.find(tenant_query(auth.society_id, {"is_active": True})).to_list(length=1000)
 
     primary_by_flat: dict[ObjectId, dict] = {}
     for r in residents:
@@ -37,7 +42,7 @@ async def list_flats(search: str | None = None):
             continue
         fid = d["_id"]
         res_doc = primary_by_flat.get(fid)
-        bills_cnt, pays_cnt = await _flat_has_history(db, fid)
+        bills_cnt, pays_cnt = await _flat_has_history(db, fid, auth.society_id)
         results.append({
             "id": str(fid),
             "flat_number": d["flat_number"],
@@ -55,17 +60,20 @@ async def list_flats(search: str | None = None):
 
 
 @router.get("/flats/{flat_id}")
-async def get_flat_detail(flat_id: str):
+async def get_flat_detail(
+    flat_id: str,
+    auth: AuthContext = Depends(require_permission("flats:read")),
+):
     db = get_db()
     if not ObjectId.is_valid(flat_id):
         raise HTTPException(status_code=404, detail="Flat not found.")
     flat_oid = ObjectId(flat_id)
-    d = await db.flats.find_one({"_id": flat_oid})
+    d = await db.flats.find_one(tenant_query(auth.society_id, {"_id": flat_oid}))
     if not d:
         raise HTTPException(status_code=404, detail="Flat not found.")
 
-    residents = await db.residents.find({"flat_id": flat_oid}).to_list(length=50)
-    bills_cnt, pays_cnt = await _flat_has_history(db, flat_oid)
+    residents = await db.residents.find(tenant_query(auth.society_id, {"flat_id": flat_oid})).to_list(length=50)
+    bills_cnt, pays_cnt = await _flat_has_history(db, flat_oid, auth.society_id)
     return {
         "id": str(d["_id"]),
         "flat_number": d["flat_number"],
@@ -94,9 +102,12 @@ async def get_flat_detail(flat_id: str):
 
 
 @router.post("/flats", status_code=201)
-async def create_flat(payload: FlatCreate):
+async def create_flat(
+    payload: FlatCreate,
+    auth: AuthContext = Depends(require_permission("flats:write")),
+):
     db = get_db()
-    if await db.flats.find_one({"flat_number": payload.flat_number}):
+    if await db.flats.find_one(tenant_query(auth.society_id, {"flat_number": payload.flat_number})):
         raise HTTPException(status_code=409, detail="Flat number already exists.")
     now = datetime.now(timezone.utc)
     doc = {
@@ -109,6 +120,8 @@ async def create_flat(payload: FlatCreate):
         "created_at": now,
         "updated_at": now,
     }
+    if auth.society_id is not None:
+        doc["society_id"] = auth.society_id
     try:
         res = await db.flats.insert_one(doc)
     except DuplicateKeyError:
@@ -120,21 +133,27 @@ async def create_flat(payload: FlatCreate):
         entity_type="flat",
         entity_id=res.inserted_id,
         metadata={"flat_id": res.inserted_id},
+        actor=auth.username,
+        society_id=auth.society_id,
     )
     return {"id": str(res.inserted_id), "flat_number": doc["flat_number"]}
 
 
 @router.patch("/flats/{flat_id}")
-async def update_flat(flat_id: str, payload: FlatUpdate):
+async def update_flat(
+    flat_id: str,
+    payload: FlatUpdate,
+    auth: AuthContext = Depends(require_permission("flats:write")),
+):
     db = get_db()
     if not ObjectId.is_valid(flat_id):
         raise HTTPException(status_code=404, detail="Flat not found.")
     flat_oid = ObjectId(flat_id)
-    existing = await db.flats.find_one({"_id": flat_oid})
+    existing = await db.flats.find_one(tenant_query(auth.society_id, {"_id": flat_oid}))
     if not existing:
         raise HTTPException(status_code=404, detail="Flat not found.")
 
-    bills_cnt, pays_cnt = await _flat_has_history(db, flat_oid)
+    bills_cnt, pays_cnt = await _flat_has_history(db, flat_oid, auth.society_id)
     has_history = (bills_cnt + pays_cnt) > 0
 
     if payload.flat_number is not None and payload.flat_number != existing["flat_number"]:
@@ -143,7 +162,7 @@ async def update_flat(flat_id: str, payload: FlatUpdate):
                 status_code=409,
                 detail="Cannot rename flat_number because historical bills or payments exist for this flat.",
             )
-        dup = await db.flats.find_one({"flat_number": payload.flat_number})
+        dup = await db.flats.find_one(tenant_query(auth.society_id, {"flat_number": payload.flat_number}))
         if dup and dup["_id"] != flat_oid:
             raise HTTPException(status_code=409, detail="Flat number already exists.")
 
@@ -161,23 +180,29 @@ async def update_flat(flat_id: str, payload: FlatUpdate):
     if payload.is_active is not None:
         updates["is_active"] = payload.is_active
 
-    await db.flats.update_one({"_id": flat_oid}, {"$set": updates})
+    await db.flats.update_one(tenant_query(auth.society_id, {"_id": flat_oid}), {"$set": updates})
     await write_audit_log(
         db,
         action="flat.updated",
         entity_type="flat",
         entity_id=flat_oid,
         metadata={"flat_id": flat_oid},
+        actor=auth.username,
+        society_id=auth.society_id,
     )
     return {"id": flat_id, "updated": True}
 
 
 @router.get("/residents")
-async def list_residents(flat_id: str | None = None, search: str | None = None):
+async def list_residents(
+    flat_id: str | None = None,
+    search: str | None = None,
+    auth: AuthContext = Depends(require_permission("residents:read")),
+):
     db = get_db()
-    query = {"flat_id": ObjectId(flat_id)} if flat_id and ObjectId.is_valid(flat_id) else {}
-    docs = await db.residents.find(query).to_list(length=1000)
-    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=500)}
+    base = {"flat_id": ObjectId(flat_id)} if flat_id and ObjectId.is_valid(flat_id) else {}
+    docs = await db.residents.find(tenant_query(auth.society_id, base)).to_list(length=1000)
+    flats_by_id = {f["_id"]: f for f in await db.flats.find(tenant_query(auth.society_id)).to_list(length=500)}
 
     q = search.strip().lower() if search and search.strip() else None
     results = []
@@ -209,16 +234,19 @@ async def list_residents(flat_id: str | None = None, search: str | None = None):
 
 
 @router.get("/residents/{resident_id}")
-async def get_resident_detail(resident_id: str):
+async def get_resident_detail(
+    resident_id: str,
+    auth: AuthContext = Depends(require_permission("residents:read")),
+):
     db = get_db()
     if not ObjectId.is_valid(resident_id):
         raise HTTPException(status_code=404, detail="Resident not found.")
     res_oid = ObjectId(resident_id)
-    d = await db.residents.find_one({"_id": res_oid})
+    d = await db.residents.find_one(tenant_query(auth.society_id, {"_id": res_oid}))
     if not d:
         raise HTTPException(status_code=404, detail="Resident not found.")
 
-    flat = await db.flats.find_one({"_id": d["flat_id"]})
+    flat = await db.flats.find_one(tenant_query(auth.society_id, {"_id": d["flat_id"]}))
     bills_cnt = await db.bills.count_documents({"resident_id": res_oid})
     return {
         "id": str(d["_id"]),
@@ -237,11 +265,14 @@ async def get_resident_detail(resident_id: str):
 
 
 @router.post("/residents", status_code=201)
-async def create_resident(payload: ResidentCreate):
+async def create_resident(
+    payload: ResidentCreate,
+    auth: AuthContext = Depends(require_permission("residents:write")),
+):
     db = get_db()
     now = datetime.now(timezone.utc)
     flat_oid = ObjectId(payload.flat_id)
-    if not await db.flats.find_one({"_id": flat_oid}):
+    if not await db.flats.find_one(tenant_query(auth.society_id, {"_id": flat_oid})):
         raise HTTPException(status_code=404, detail="Flat not found.")
     doc = {
         "flat_id": flat_oid,
@@ -254,6 +285,8 @@ async def create_resident(payload: ResidentCreate):
         "created_at": now,
         "updated_at": now,
     }
+    if auth.society_id is not None:
+        doc["society_id"] = auth.society_id
     res = await db.residents.insert_one(doc)
     await write_audit_log(
         db,
@@ -261,17 +294,23 @@ async def create_resident(payload: ResidentCreate):
         entity_type="resident",
         entity_id=res.inserted_id,
         metadata={"flat_id": flat_oid},
+        actor=auth.username,
+        society_id=auth.society_id,
     )
     return {"id": str(res.inserted_id), "flat_id": payload.flat_id}
 
 
 @router.patch("/residents/{resident_id}")
-async def update_resident(resident_id: str, payload: ResidentUpdate):
+async def update_resident(
+    resident_id: str,
+    payload: ResidentUpdate,
+    auth: AuthContext = Depends(require_permission("residents:write")),
+):
     db = get_db()
     if not ObjectId.is_valid(resident_id):
         raise HTTPException(status_code=404, detail="Resident not found.")
     res_oid = ObjectId(resident_id)
-    existing = await db.residents.find_one({"_id": res_oid})
+    existing = await db.residents.find_one(tenant_query(auth.society_id, {"_id": res_oid}))
     if not existing:
         raise HTTPException(status_code=404, detail="Resident not found.")
 
@@ -282,7 +321,7 @@ async def update_resident(resident_id: str, payload: ResidentUpdate):
                 status_code=409,
                 detail="Cannot reassign flat_id because historical bills exist for this resident.",
             )
-        if not await db.flats.find_one({"_id": ObjectId(payload.flat_id)}):
+        if not await db.flats.find_one(tenant_query(auth.society_id, {"_id": ObjectId(payload.flat_id)})):
             raise HTTPException(status_code=404, detail="Target flat not found.")
 
     updates: dict = {"updated_at": datetime.now(timezone.utc)}
@@ -301,12 +340,14 @@ async def update_resident(resident_id: str, payload: ResidentUpdate):
     if payload.is_active is not None:
         updates["is_active"] = payload.is_active
 
-    await db.residents.update_one({"_id": res_oid}, {"$set": updates})
+    await db.residents.update_one(tenant_query(auth.society_id, {"_id": res_oid}), {"$set": updates})
     await write_audit_log(
         db,
         action="resident.updated",
         entity_type="resident",
         entity_id=res_oid,
         metadata={"flat_id": updates.get("flat_id", existing["flat_id"])},
+        actor=auth.username,
+        society_id=auth.society_id,
     )
     return {"id": resident_id, "updated": True}

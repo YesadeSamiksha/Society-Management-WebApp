@@ -4,6 +4,16 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 async def ensure_indexes(db: AsyncDatabase) -> None:
     """Create all required unique and query indexes idempotently."""
+    await db.societies.create_indexes([
+        IndexModel([("code", ASCENDING)], unique=True, name="uniq_society_code"),
+    ])
+    await db.roles.create_indexes([
+        IndexModel([("society_id", ASCENDING), ("name", ASCENDING)], unique=True, name="uniq_role_society_name"),
+    ])
+    await db.users.create_indexes([
+        IndexModel([("society_id", ASCENDING), ("username", ASCENDING)], unique=True, name="uniq_user_society_username"),
+        IndexModel([("username", ASCENDING)], name="idx_user_username"),
+    ])
     await db.admin_users.create_indexes([
         IndexModel([("username", ASCENDING)], unique=True),
     ])
@@ -12,15 +22,19 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     ])
     await db.flats.create_indexes([
         IndexModel([("flat_number", ASCENDING)], unique=True),
+        IndexModel([("society_id", ASCENDING), ("flat_number", ASCENDING)], name="idx_society_flat_number"),
     ])
     await db.residents.create_indexes([
         IndexModel([("flat_id", ASCENDING), ("is_active", ASCENDING)]),
+        IndexModel([("society_id", ASCENDING), ("flat_id", ASCENDING), ("is_active", ASCENDING)], name="idx_society_resident_flat"),
     ])
     await db.bills.create_indexes([
         IndexModel([("bill_number", ASCENDING)], unique=True),
         IndexModel([("flat_id", ASCENDING), ("period_year", ASCENDING), ("period_month", ASCENDING)], unique=True),
         IndexModel([("distribution_status", ASCENDING), ("due_date", ASCENDING)]),
         IndexModel([("flat_id", ASCENDING), ("status", ASCENDING)]),
+        IndexModel([("society_id", ASCENDING), ("bill_number", ASCENDING)], name="idx_society_bill_number"),
+        IndexModel([("society_id", ASCENDING), ("status", ASCENDING), ("due_date", ASCENDING)], name="idx_society_bill_status_due"),
     ])
     await db.bill_distributions.create_indexes([
         IndexModel([("bill_id", ASCENDING)], unique=True),
@@ -49,6 +63,7 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     ])
     await db.payments.create_indexes([
         IndexModel([("flat_id", ASCENDING), ("effective_payment_date", ASCENDING)]),
+        IndexModel([("society_id", ASCENDING), ("flat_id", ASCENDING), ("effective_payment_date", ASCENDING)], name="idx_society_payment_flat_date"),
         IndexModel(
             [("idempotency_key", ASCENDING)],
             unique=True,
@@ -73,6 +88,10 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
             name="uniq_recon_idempotency_key",
         ),
         IndexModel(
+            [("society_id", ASCENDING), ("idempotency_key", ASCENDING)],
+            name="idx_recon_society_idempotency",
+        ),
+        IndexModel(
             [("payment_id", ASCENDING), ("operation_type", ASCENDING)],
             name="idx_recon_payment_op",
         ),
@@ -86,6 +105,7 @@ async def ensure_indexes(db: AsyncDatabase) -> None:
     ])
     await db.audit_logs.create_indexes([
         IndexModel([("created_at", ASCENDING), ("action", ASCENDING)]),
+        IndexModel([("society_id", ASCENDING), ("created_at", ASCENDING)], name="idx_audit_society_created"),
     ])
     await db.login_rate_limits.create_indexes([
         IndexModel([("key", ASCENDING)], unique=True, name="uniq_login_rate_limit_key"),

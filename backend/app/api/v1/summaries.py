@@ -2,24 +2,32 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from fastapi import APIRouter, Depends
 
-from app.core.security import get_current_admin
+from app.core.rbac import AuthContext
+from app.core.security import get_current_admin, require_permission
 from app.db.client import get_db
 from app.db.decimal_utils import round_currency, to_decimal
+from app.db.tenant import tenant_query
 
 router = APIRouter(prefix="/summaries", tags=["summaries"], dependencies=[Depends(get_current_admin)])
 
 
 @router.get("/overview")
-async def get_billing_summary(approaching_days: int = 5):
+async def get_billing_summary(
+    approaching_days: int = 5,
+    auth: AuthContext = Depends(require_permission("summaries:read")),
+):
     db = get_db()
     today = date.today()
     today_dt = datetime.combine(today, time.min, tzinfo=timezone.utc)
     approaching_dt = datetime.combine(today + timedelta(days=approaching_days), time.min, tzinfo=timezone.utc)
 
-    total_flats = await db.flats.count_documents({})
-    total_residents = await db.residents.count_documents({"is_active": True})
-    total_payments = await db.payments.count_documents({"entry_type": {"$ne": "reversal"}})
-    bills = await db.bills.find().to_list(length=5000)
+    society_id = auth.society_id if isinstance(auth, AuthContext) else None
+    total_flats = await db.flats.count_documents(tenant_query(society_id))
+    total_residents = await db.residents.count_documents(tenant_query(society_id, {"is_active": True}))
+    total_payments = await db.payments.count_documents(
+        tenant_query(society_id, {"entry_type": {"$ne": "reversal"}})
+    )
+    bills = await db.bills.find(tenant_query(society_id)).to_list(length=5000)
 
     undistributed = 0
     within_deadline = 0

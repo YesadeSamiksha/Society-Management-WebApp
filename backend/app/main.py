@@ -9,10 +9,12 @@ from fastapi.responses import JSONResponse
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.logging import configure_logging
+from app.core.rbac import ROLE_SOCIETY_ADMIN
 from app.core.security import hash_password
 from app.db.client import close_db, connect_db
 from app.db.decimal_utils import to_decimal128
 from app.db.indexes import ensure_indexes
+from app.services.society_service import ensure_default_society
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
@@ -21,18 +23,38 @@ async def _bootstrap_defaults(db) -> None:
     settings = get_settings()
     now = datetime.now(timezone.utc)
 
+    default_society = await ensure_default_society(db)
+    default_society_id = default_society["_id"]
+
     if not await db.admin_users.find_one({"username": settings.ADMIN_USERNAME}):
         await db.admin_users.insert_one({
             "username": settings.ADMIN_USERNAME,
             "password_hash": hash_password(settings.ADMIN_PASSWORD),
+            "society_id": default_society_id,
             "is_active": True,
             "last_login_at": None,
             "created_at": now,
         })
 
+    if not await db.users.find_one({"username": settings.ADMIN_USERNAME, "society_id": default_society_id}):
+        await db.users.insert_one({
+            "username": settings.ADMIN_USERNAME,
+            "email": None,
+            "full_name": "Society Administrator",
+            "password_hash": hash_password(settings.ADMIN_PASSWORD),
+            "society_id": default_society_id,
+            "role": ROLE_SOCIETY_ADMIN,
+            "flat_ids": [],
+            "is_active": True,
+            "last_login_at": None,
+            "created_at": now,
+            "updated_at": now,
+        })
+
     if not await db.billing_settings.find_one({"code": "default"}):
         await db.billing_settings.insert_one({
             "code": "default",
+            "society_id": default_society_id,
             "allocation_mode": "MANUAL",
             "policy_version": 1,
             "annual_interest_rate": to_decimal128("0.12"),

@@ -21,6 +21,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 from app.core.config import get_settings
 from app.db.client import get_client
 from app.db.decimal_utils import round_currency, to_decimal, to_decimal128
+from app.db.tenant import tenant_query, tenant_storage_key
 from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.services.audit_service import write_audit_log
 from app.services.storage_service import StorageService
@@ -478,6 +479,7 @@ async def inspect_and_stage_excel(
     db: AsyncDatabase,
     filename: str,
     data: bytes,
+    society_id: Optional[ObjectId] = None,
 ) -> Dict[str, Any]:
     """
     Read-only inspection and validation of uploaded .xlsm / .xlsx / .csv.
@@ -489,7 +491,9 @@ async def inspect_and_stage_excel(
         raise ValueError(f"Unsupported file extension: {ext}")
 
     file_hash = hashlib.sha256(data).hexdigest()
-    existing_batch = await db.import_batches.find_one({"file_hash": file_hash, "status": "committed"})
+    existing_batch = await db.import_batches.find_one(
+        tenant_query(society_id, {"file_hash": file_hash, "status": "committed"})
+    )
     duplicate_file_warning = existing_batch is not None
 
     sheets, parsed_rows, validation_summary, unsupported_warnings = await asyncio.to_thread(
@@ -498,7 +502,9 @@ async def inspect_and_stage_excel(
 
     storage = StorageService()
     storage_key, _ = await asyncio.to_thread(
-        storage.put_bytes, f"imports/{file_hash}_{Path(filename).name}", data
+        storage.put_bytes,
+        tenant_storage_key(society_id, f"imports/{file_hash}_{Path(filename).name}"),
+        data,
     )
 
     valid_count = sum(1 for r in validation_summary if r["is_valid"])
@@ -525,6 +531,8 @@ async def inspect_and_stage_excel(
         "created_at": datetime.now(timezone.utc),
         "committed_at": None,
     }
+    if society_id is not None:
+        batch_doc["society_id"] = society_id
     res = await db.import_batches.insert_one(batch_doc)
 
     await write_audit_log(
@@ -533,6 +541,7 @@ async def inspect_and_stage_excel(
         entity_type="import_batch",
         entity_id=res.inserted_id,
         metadata={"batch_id": res.inserted_id, "valid_rows": valid_count, "status": "previewed"},
+        society_id=society_id,
     )
 
     return {
@@ -592,6 +601,7 @@ async def commit_import_batch(
     batch_id: str,
     on_duplicate: str = "skip",
     actor: str = "admin",
+    society_id: Optional[ObjectId] = None,
 ) -> Dict[str, Any]:
     """
     Commit validated rows from a staged import batch inside a MongoDB transaction.
@@ -604,9 +614,12 @@ async def commit_import_batch(
     client = get_client()
 
     async def _tx(session: AsyncClientSession) -> Dict[str, Any]:
-        batch = await db.import_batches.find_one({"_id": batch_oid}, session=session)
+        batch = await db.import_batches.find_one(
+            tenant_query(society_id, {"_id": batch_oid}), session=session
+        )
         if not batch:
             raise ValueError("Import batch not found.")
+        eff_society_id = society_id if society_id is not None else batch.get("society_id")
 
         if batch.get("status") == "committed" and batch.get("commit_summary"):
             return batch["commit_summary"]
@@ -628,21 +641,23 @@ async def commit_import_batch(
             p = entry["parsed"]
             flat_no = p["flat_number"]
 
-            # 1. Match or create flat by normalized flat_number
-            flat = await db.flats.find_one({"flat_number": flat_no}, session=session)
+            # 1. Match or create flat by normalized flat_number within society
+            flat = await db.flats.find_one(
+                tenant_query(eff_society_id, {"flat_number": flat_no}), session=session
+            )
             if flat is None:
-                f_res = await db.flats.insert_one(
-                    {
-                        "flat_number": flat_no,
-                        "wing": flat_no.split("/")[0] if "/" in flat_no else None,
-                        "area_label": p.get("area_label") or flat_no,
-                        "unit_area_sqft": p["unit_area_sqft"],
-                        "status": "occupied",
-                        "created_at": now_utc,
-                        "updated_at": now_utc,
-                    },
-                    session=session,
-                )
+                flat_doc = {
+                    "flat_number": flat_no,
+                    "wing": flat_no.split("/")[0] if "/" in flat_no else None,
+                    "area_label": p.get("area_label") or flat_no,
+                    "unit_area_sqft": p["unit_area_sqft"],
+                    "status": "occupied",
+                    "created_at": now_utc,
+                    "updated_at": now_utc,
+                }
+                if eff_society_id is not None:
+                    flat_doc["society_id"] = eff_society_id
+                f_res = await db.flats.insert_one(flat_doc, session=session)
                 flat_oid = f_res.inserted_id
                 flats_created += 1
             else:
@@ -651,35 +666,40 @@ async def commit_import_batch(
 
             # 2. Match or create active primary resident
             resident = await db.residents.find_one(
-                {"flat_id": flat_oid, "is_active": True, "is_primary": True},
+                tenant_query(eff_society_id, {"flat_id": flat_oid, "is_active": True, "is_primary": True}),
                 session=session,
             )
             if resident is None and p.get("resident_name"):
-                r_res = await db.residents.insert_one(
-                    {
-                        "flat_id": flat_oid,
-                        "full_name": p["resident_name"],
-                        "phone": p.get("phone"),
-                        "email": p.get("email"),
-                        "resident_type": "owner",
-                        "is_primary": True,
-                        "is_active": True,
-                        "created_at": now_utc,
-                        "updated_at": now_utc,
-                    },
-                    session=session,
-                )
+                res_doc = {
+                    "flat_id": flat_oid,
+                    "full_name": p["resident_name"],
+                    "phone": p.get("phone"),
+                    "email": p.get("email"),
+                    "resident_type": "owner",
+                    "is_primary": True,
+                    "is_active": True,
+                    "created_at": now_utc,
+                    "updated_at": now_utc,
+                }
+                if eff_society_id is not None:
+                    res_doc["society_id"] = eff_society_id
+                r_res = await db.residents.insert_one(res_doc, session=session)
                 resident_oid = r_res.inserted_id
             else:
                 resident_oid = resident["_id"] if resident else None
 
             # 3. Check duplicate bill by (flat_id, period_year, period_month) OR bill_number
             existing_bill = await db.bills.find_one(
-                {"flat_id": flat_oid, "period_year": p["period_year"], "period_month": p["period_month"]},
+                tenant_query(
+                    eff_society_id,
+                    {"flat_id": flat_oid, "period_year": p["period_year"], "period_month": p["period_month"]},
+                ),
                 session=session,
             )
             if existing_bill is None:
-                existing_bill = await db.bills.find_one({"bill_number": p["bill_number"]}, session=session)
+                existing_bill = await db.bills.find_one(
+                    tenant_query(eff_society_id, {"bill_number": p["bill_number"]}), session=session
+                )
 
             if existing_bill is not None:
                 if on_duplicate == "error":
@@ -757,6 +777,7 @@ async def commit_import_batch(
                         "version": 1,
                         "generated_at": now_utc,
                         "updated_at": now_utc,
+                        **({"society_id": eff_society_id} if eff_society_id is not None else {}),
                     },
                     session=session,
                 )
@@ -813,6 +834,7 @@ async def commit_import_batch(
                             "allocation_status": "unallocated",
                             "needs_admin_review": True,
                             "possible_duplicate": False,
+                            **({"society_id": eff_society_id} if eff_society_id is not None else {}),
                             "policy_version": 0,
                             "receipt_number": rcpt_no,
                             "import_batch_id": batch_oid,
@@ -865,6 +887,7 @@ async def commit_import_batch(
             metadata={"batch_id": batch_oid, "valid_rows": bills_created, "status": "committed"},
             actor=actor,
             session=session,
+            society_id=eff_society_id,
         )
         return summary
 
@@ -874,6 +897,7 @@ async def commit_import_batch(
 async def export_workbook(
     db: AsyncDatabase,
     fmt: str = "xlsm",
+    society_id: Optional[ObjectId] = None,
 ) -> Tuple[bytes, str, List[str]]:
     """
     Export database records in XLSM, XLSX, or CSV format from a copy of
@@ -885,15 +909,15 @@ async def export_workbook(
     if not template_path.exists():
         raise FileNotFoundError("Excel export template is missing.")
 
-    bills = await db.bills.find().sort([("period_year", 1), ("period_month", 1), ("bill_number", 1)]).to_list(length=5000)
-    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=2000)}
+    bills = await db.bills.find(tenant_query(society_id)).sort([("period_year", 1), ("period_month", 1), ("bill_number", 1)]).to_list(length=5000)
+    flats_by_id = {f["_id"]: f for f in await db.flats.find(tenant_query(society_id)).to_list(length=2000)}
     residents_by_flat = {}
-    for r in await db.residents.find({"is_active": True}).to_list(length=2000):
+    for r in await db.residents.find(tenant_query(society_id, {"is_active": True})).to_list(length=2000):
         if r["flat_id"] not in residents_by_flat or r.get("is_primary"):
             residents_by_flat[r["flat_id"]] = r
 
     payments_by_bill: Dict[ObjectId, dict] = {}
-    for p in await db.payments.find({"entry_type": {"$ne": "reversal"}}).to_list(length=5000):
+    for p in await db.payments.find(tenant_query(society_id, {"entry_type": {"$ne": "reversal"}})).to_list(length=5000):
         payments_by_bill[p["bill_id"]] = p
 
     rows_data: List[List[Any]] = []

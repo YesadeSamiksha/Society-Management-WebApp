@@ -9,6 +9,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from app.db.client import get_client
 from app.db.decimal_utils import round_currency, to_decimal, to_decimal128
+from app.db.tenant import tenant_query
 from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.payment import (
     HistoricalAllocationRequest,
@@ -25,14 +26,20 @@ def _hash_op(operation_type: str, payment_id: str, payload: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-async def list_pending_reconciliations(db: AsyncDatabase) -> List[Dict[str, Any]]:
+async def list_pending_reconciliations(
+    db: AsyncDatabase,
+    society_id: ObjectId | None = None,
+) -> List[Dict[str, Any]]:
     """Return all unreconciled historical bills and their imported historical payments."""
     bills = await db.bills.find(
-        {"$or": [{"balance_reconciled": False}, {"status": "unreconciled_historical"}]}
+        tenant_query(
+            society_id,
+            {"$or": [{"balance_reconciled": False}, {"status": "unreconciled_historical"}]},
+        )
     ).to_list(length=1000)
 
-    flats_by_id = {f["_id"]: f for f in await db.flats.find().to_list(length=500)}
-    residents_by_id = {r["_id"]: r for r in await db.residents.find().to_list(length=1000)}
+    flats_by_id = {f["_id"]: f for f in await db.flats.find(tenant_query(society_id)).to_list(length=500)}
+    residents_by_id = {r["_id"]: r for r in await db.residents.find(tenant_query(society_id)).to_list(length=1000)}
 
     results: List[Dict[str, Any]] = []
     for b in bills:
@@ -203,13 +210,16 @@ async def resolve_historical_duplicate(
     payment_id: str,
     req: HistoricalDuplicateResolutionRequest,
     actor: str = "admin",
+    society_id: ObjectId | None = None,
 ) -> dict:
     if not ObjectId.is_valid(payment_id):
         raise ValueError("Invalid payment ID.")
 
     op_type = "resolve_duplicate"
     req_hash = _hash_op(op_type, payment_id, req.model_dump(mode="json", exclude={"idempotency_key"}))
-    existing_op = await db.reconciliation_operations.find_one({"idempotency_key": req.idempotency_key})
+    existing_op = await db.reconciliation_operations.find_one(
+        tenant_query(society_id, {"idempotency_key": req.idempotency_key})
+    )
     if existing_op is not None:
         if existing_op.get("request_hash") == req_hash:
             return existing_op["response_snapshot"]
@@ -220,7 +230,7 @@ async def resolve_historical_duplicate(
 
     async def _tx(session: AsyncClientSession) -> dict:
         dup_op = await db.reconciliation_operations.find_one(
-            {"idempotency_key": req.idempotency_key}, session=session
+            tenant_query(society_id, {"idempotency_key": req.idempotency_key}), session=session
         )
         if dup_op is not None:
             if dup_op.get("request_hash") == req_hash:
@@ -228,7 +238,7 @@ async def resolve_historical_duplicate(
             raise IdempotencyConflictError("Idempotency key reused with a different payload.")
 
         now_utc = datetime.now(timezone.utc)
-        pay = await db.payments.find_one({"_id": pay_oid}, session=session)
+        pay = await db.payments.find_one(tenant_query(society_id, {"_id": pay_oid}), session=session)
         if not pay or pay.get("entry_type") != "historical_import":
             raise ValueError("Historical payment not found.")
         if not pay.get("possible_duplicate") or pay.get("duplicate_review_status", "pending_review") != "pending_review":
@@ -266,20 +276,21 @@ async def resolve_historical_duplicate(
             **bill_state,
         }
 
-        await db.reconciliation_operations.insert_one(
-            {
-                "operation_type": op_type,
-                "idempotency_key": req.idempotency_key,
-                "request_hash": req_hash,
-                "payment_id": pay_oid,
-                "bill_id": bill["_id"],
-                "flat_id": bill["flat_id"],
-                "actor": actor,
-                "response_snapshot": response,
-                "created_at": now_utc,
-            },
-            session=session,
-        )
+        eff_society_id = society_id if society_id is not None else bill.get("society_id")
+        op_doc = {
+            "operation_type": op_type,
+            "idempotency_key": req.idempotency_key,
+            "request_hash": req_hash,
+            "payment_id": pay_oid,
+            "bill_id": bill["_id"],
+            "flat_id": bill["flat_id"],
+            "actor": actor,
+            "response_snapshot": response,
+            "created_at": now_utc,
+        }
+        if eff_society_id is not None:
+            op_doc["society_id"] = eff_society_id
+        await db.reconciliation_operations.insert_one(op_doc, session=session)
         await write_audit_log(
             db,
             action="historical_payment.duplicate_resolved",
@@ -296,6 +307,7 @@ async def resolve_historical_duplicate(
             },
             actor=actor,
             session=session,
+            society_id=eff_society_id,
         )
         return response
 
@@ -307,13 +319,16 @@ async def allocate_historical_payment(
     payment_id: str,
     req: HistoricalAllocationRequest,
     actor: str = "admin",
+    society_id: ObjectId | None = None,
 ) -> dict:
     if not ObjectId.is_valid(payment_id):
         raise ValueError("Invalid payment ID.")
 
     op_type = "allocate_historical_payment"
     req_hash = _hash_op(op_type, payment_id, req.model_dump(mode="json", exclude={"idempotency_key"}))
-    existing_op = await db.reconciliation_operations.find_one({"idempotency_key": req.idempotency_key})
+    existing_op = await db.reconciliation_operations.find_one(
+        tenant_query(society_id, {"idempotency_key": req.idempotency_key})
+    )
     if existing_op is not None:
         if existing_op.get("request_hash") == req_hash:
             return existing_op["response_snapshot"]
@@ -324,7 +339,7 @@ async def allocate_historical_payment(
 
     async def _tx(session: AsyncClientSession) -> dict:
         dup_op = await db.reconciliation_operations.find_one(
-            {"idempotency_key": req.idempotency_key}, session=session
+            tenant_query(society_id, {"idempotency_key": req.idempotency_key}), session=session
         )
         if dup_op is not None:
             if dup_op.get("request_hash") == req_hash:
@@ -332,7 +347,7 @@ async def allocate_historical_payment(
             raise IdempotencyConflictError("Idempotency key reused with a different payload.")
 
         now_utc = datetime.now(timezone.utc)
-        pay = await db.payments.find_one({"_id": pay_oid}, session=session)
+        pay = await db.payments.find_one(tenant_query(society_id, {"_id": pay_oid}), session=session)
         if not pay or pay.get("entry_type") != "historical_import":
             raise ValueError("Historical payment not found.")
         if pay.get("allocation_status") == "voided_duplicate":
@@ -400,20 +415,21 @@ async def allocate_historical_payment(
             **bill_state,
         }
 
-        await db.reconciliation_operations.insert_one(
-            {
-                "operation_type": op_type,
-                "idempotency_key": req.idempotency_key,
-                "request_hash": req_hash,
-                "payment_id": pay_oid,
-                "bill_id": bill["_id"],
-                "flat_id": bill["flat_id"],
-                "actor": actor,
-                "response_snapshot": response,
-                "created_at": now_utc,
-            },
-            session=session,
-        )
+        eff_society_id = society_id if society_id is not None else bill.get("society_id")
+        op_doc = {
+            "operation_type": op_type,
+            "idempotency_key": req.idempotency_key,
+            "request_hash": req_hash,
+            "payment_id": pay_oid,
+            "bill_id": bill["_id"],
+            "flat_id": bill["flat_id"],
+            "actor": actor,
+            "response_snapshot": response,
+            "created_at": now_utc,
+        }
+        if eff_society_id is not None:
+            op_doc["society_id"] = eff_society_id
+        await db.reconciliation_operations.insert_one(op_doc, session=session)
         await write_audit_log(
             db,
             action="historical_payment.allocated",
@@ -430,6 +446,7 @@ async def allocate_historical_payment(
             },
             actor=actor,
             session=session,
+            society_id=eff_society_id,
         )
         return response
 

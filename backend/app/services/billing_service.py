@@ -11,6 +11,7 @@ from pymongo.errors import DuplicateKeyError
 from app.core.config import get_settings
 from app.db.client import get_client
 from app.db.decimal_utils import round_currency, to_decimal, to_decimal128
+from app.db.tenant import tenant_counter_id, tenant_query, tenant_storage_key
 from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.billing import BillDistributionRequest, BillGenerateRequest, BulkBillGenerateRequest
 from app.services.audit_service import write_audit_log
@@ -28,20 +29,25 @@ def _to_utc_dt(d: date) -> datetime:
     return datetime.combine(d, time.min, tzinfo=timezone.utc)
 
 
-async def generate_bill(db: AsyncDatabase, req: BillGenerateRequest) -> dict:
+async def generate_bill(
+    db: AsyncDatabase,
+    req: BillGenerateRequest,
+    society_id: ObjectId | None = None,
+) -> dict:
     client = get_client()
     flat_oid = ObjectId(req.flat_id)
 
     async def _tx(session: AsyncClientSession) -> dict:
         now_utc = datetime.now(timezone.utc)
-        flat = await db.flats.find_one({"_id": flat_oid}, session=session)
+        flat = await db.flats.find_one(tenant_query(society_id, {"_id": flat_oid}), session=session)
         if not flat:
             raise ValueError("Flat not found.")
+        eff_society_id = society_id if society_id is not None else flat.get("society_id")
         resident = await db.residents.find_one(
             {"flat_id": flat_oid, "is_active": True, "is_primary": True},
             session=session,
         )
-        counter_id = f"bill_{req.period_year}_{req.period_month:02d}"
+        counter_id = tenant_counter_id(eff_society_id, f"bill_{req.period_year}_{req.period_month:02d}")
         c_res = await db.counters.find_one_and_update(
             {"_id": counter_id},
             {"$inc": {"seq": 1}, "$set": {"updated_at": now_utc}},
@@ -95,6 +101,8 @@ async def generate_bill(db: AsyncDatabase, req: BillGenerateRequest) -> dict:
             "generated_at": now_utc,
             "updated_at": now_utc,
         }
+        if eff_society_id is not None:
+            doc["society_id"] = eff_society_id
         res = await db.bills.insert_one(doc, session=session)
         await write_audit_log(
             db,
@@ -103,6 +111,7 @@ async def generate_bill(db: AsyncDatabase, req: BillGenerateRequest) -> dict:
             entity_id=res.inserted_id,
             metadata={"flat_id": flat_oid, "bill_id": res.inserted_id, "bill_number": bill_number},
             session=session,
+            society_id=eff_society_id,
         )
         doc["_id"] = res.inserted_id
         return doc
@@ -110,7 +119,11 @@ async def generate_bill(db: AsyncDatabase, req: BillGenerateRequest) -> dict:
     return await run_in_transaction(client, _tx)
 
 
-async def record_bill_distributions(db: AsyncDatabase, req: BillDistributionRequest) -> int:
+async def record_bill_distributions(
+    db: AsyncDatabase,
+    req: BillDistributionRequest,
+    society_id: ObjectId | None = None,
+) -> int:
     client = get_client()
     schedule = compute_distribution_schedule(req.distribution_date)
 
@@ -119,7 +132,7 @@ async def record_bill_distributions(db: AsyncDatabase, req: BillDistributionRequ
         updated_count = 0
         for b_id in req.bill_ids:
             bill_oid = ObjectId(b_id)
-            bill = await db.bills.find_one({"_id": bill_oid}, session=session)
+            bill = await db.bills.find_one(tenant_query(society_id, {"_id": bill_oid}), session=session)
             if not bill:
                 raise ValueError(f"Bill {b_id} not found.")
             if bill.get("distribution_status") == "distributed":
@@ -162,6 +175,7 @@ async def record_bill_distributions(db: AsyncDatabase, req: BillDistributionRequ
                 entity_id=bill_oid,
                 metadata={"flat_id": bill["flat_id"], "bill_id": bill_oid, "status": "distributed"},
                 session=session,
+                society_id=society_id if society_id is not None else bill.get("society_id"),
             )
             updated_count += 1
         return updated_count
@@ -249,11 +263,15 @@ async def accrue_interest_for_bill(db: AsyncDatabase, bill_oid: ObjectId, as_of_
     return await run_in_transaction(client, _tx)
 
 
-async def accrue_interest_as_of(db: AsyncDatabase, as_of_date: date) -> dict:
+async def accrue_interest_as_of(
+    db: AsyncDatabase,
+    as_of_date: date,
+    society_id: ObjectId | None = None,
+) -> dict:
     """Process interest accrual per bill so each bill commits in its own isolated ACID transaction."""
     bill_ids = await db.bills.distinct(
         "_id",
-        {"distribution_status": "distributed", "status": {"$ne": "paid"}},
+        tenant_query(society_id, {"distribution_status": "distributed", "status": {"$ne": "paid"}}),
     )
     posted_count = 0
     total_posted = Decimal("0.00")
@@ -267,26 +285,30 @@ async def accrue_interest_as_of(db: AsyncDatabase, as_of_date: date) -> dict:
     return {"posted_bills": posted_count, "total_interest_posted": str(round_currency(total_posted))}
 
 
-async def bulk_generate_bills(db: AsyncDatabase, req: BulkBillGenerateRequest) -> dict:
+async def bulk_generate_bills(
+    db: AsyncDatabase,
+    req: BulkBillGenerateRequest,
+    society_id: ObjectId | None = None,
+) -> dict:
     """Generate bills for selected flats or all occupied flats for the given period."""
     if req.flat_ids is not None:
         target_flats = [ObjectId(fid) for fid in req.flat_ids]
     else:
-        target_flats = await db.flats.distinct("_id", {"status": "occupied"})
+        target_flats = await db.flats.distinct("_id", tenant_query(society_id, {"status": "occupied"}))
 
     created_ids: list[str] = []
     skipped_count = 0
 
     for flat_oid in target_flats:
         existing = await db.bills.find_one(
-            {"flat_id": flat_oid, "period_year": req.period_year, "period_month": req.period_month}
+            tenant_query(society_id, {"flat_id": flat_oid, "period_year": req.period_year, "period_month": req.period_month})
         )
         if existing is not None:
             skipped_count += 1
             continue
 
         # Carry forward previous unpaid principal from latest prior bill if any
-        latest_prev = await db.bills.find_one({"flat_id": flat_oid})
+        latest_prev = await db.bills.find_one(tenant_query(society_id, {"flat_id": flat_oid}))
         prev_principal = (
             to_decimal(latest_prev["previous_outstanding_principal"])
             if latest_prev
@@ -301,7 +323,7 @@ async def bulk_generate_bills(db: AsyncDatabase, req: BulkBillGenerateRequest) -
             line_items=req.line_items,
         )
         try:
-            doc = await generate_bill(db, single_req)
+            doc = await generate_bill(db, single_req, society_id=society_id)
             created_ids.append(str(doc["_id"]))
         except DuplicateKeyError:
             skipped_count += 1
@@ -313,14 +335,16 @@ async def render_and_store_bill_document(
     db: AsyncDatabase,
     bill_id: str,
     fmt: str = "docx",
+    society_id: ObjectId | None = None,
 ) -> tuple[bytes, str]:
     """Render bill DOCX (from original template) or PDF, store in private StorageService, and return bytes + filename."""
     if not ObjectId.is_valid(bill_id):
         raise ValueError("Invalid bill ID.")
     bill_oid = ObjectId(bill_id)
-    bill = await db.bills.find_one({"_id": bill_oid})
+    bill = await db.bills.find_one(tenant_query(society_id, {"_id": bill_oid}))
     if not bill:
         raise ValueError("Bill not found.")
+    eff_society_id = society_id if society_id is not None else bill.get("society_id")
 
     flat = await db.flats.find_one({"_id": bill["flat_id"]})
     if not flat:
@@ -338,7 +362,7 @@ async def render_and_store_bill_document(
     docx_bytes = await asyncio.to_thread(render_bill_docx_from_template, template_path, context)
 
     storage = StorageService()
-    docx_key = f"bills/{bill['bill_number']}_{bill_id}.docx"
+    docx_key = tenant_storage_key(eff_society_id, f"bills/{bill['bill_number']}_{bill_id}.docx")
     await asyncio.to_thread(
         storage.put_bytes,
         docx_key,
@@ -359,6 +383,7 @@ async def render_and_store_bill_document(
             entity_type="bill",
             entity_id=bill_oid,
             metadata={"flat_id": flat["_id"], "bill_id": bill_oid, "bill_number": bill["bill_number"]},
+            society_id=eff_society_id,
         )
         return pdf_bytes, f"Bill_{bill['bill_number']}.pdf"
 
@@ -369,5 +394,6 @@ async def render_and_store_bill_document(
         entity_type="bill",
         entity_id=bill_oid,
         metadata={"flat_id": flat["_id"], "bill_id": bill_oid, "bill_number": bill["bill_number"]},
+        society_id=eff_society_id,
     )
     return docx_bytes, f"Bill_{bill['bill_number']}.docx"

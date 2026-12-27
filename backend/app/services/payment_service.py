@@ -10,6 +10,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 
 from app.db.client import get_client
 from app.db.decimal_utils import round_currency, to_decimal, to_decimal128
+from app.db.tenant import tenant_counter_id, tenant_query, tenant_storage_key
 from app.db.tx_utils import OptimisticConcurrencyError, run_in_transaction
 from app.schemas.payment import PaymentCreateRequest, PaymentReversalRequest
 from app.services.allocation_strategy import BillBalances, get_allocation_strategy
@@ -57,8 +58,13 @@ def _hash_reversal_request(payment_id: str, req: PaymentReversalRequest) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-async def _next_receipt_number(db: AsyncDatabase, year: int, session: AsyncClientSession) -> str:
-    counter_id = f"receipt_{year}"
+async def _next_receipt_number(
+    db: AsyncDatabase,
+    year: int,
+    session: AsyncClientSession,
+    society_id: ObjectId | None = None,
+) -> str:
+    counter_id = tenant_counter_id(society_id, f"receipt_{year}")
     res = await db.counters.find_one_and_update(
         {"_id": counter_id},
         {"$inc": {"seq": 1}, "$set": {"updated_at": datetime.now(timezone.utc)}},
@@ -69,13 +75,18 @@ async def _next_receipt_number(db: AsyncDatabase, year: int, session: AsyncClien
     return f"RCPT-{year}-{res['seq']:05d}"
 
 
-async def record_payment(db: AsyncDatabase, req: PaymentCreateRequest, actor: str = "admin") -> dict:
+async def record_payment(
+    db: AsyncDatabase,
+    req: PaymentCreateRequest,
+    actor: str = "admin",
+    society_id: ObjectId | None = None,
+) -> dict:
     """
     Record an immutable payment with idempotency, backdated interest reconciliation,
     sub-paise residual handling, optimistic concurrency, and atomic receipt generation.
     """
     req_hash = _hash_payment_request(req)
-    existing = await db.payments.find_one({"idempotency_key": req.idempotency_key})
+    existing = await db.payments.find_one(tenant_query(society_id, {"idempotency_key": req.idempotency_key}))
     if existing is not None:
         if existing.get("request_hash") == req_hash:
             existing["id"] = str(existing["_id"])
@@ -88,7 +99,9 @@ async def record_payment(db: AsyncDatabase, req: PaymentCreateRequest, actor: st
 
     async def _tx(session: AsyncClientSession) -> dict:
         # Re-check idempotency inside transaction for concurrent requests
-        dup = await db.payments.find_one({"idempotency_key": req.idempotency_key}, session=session)
+        dup = await db.payments.find_one(
+            tenant_query(society_id, {"idempotency_key": req.idempotency_key}), session=session
+        )
         if dup is not None:
             if dup.get("request_hash") == req_hash:
                 dup["id"] = str(dup["_id"])
@@ -100,7 +113,10 @@ async def record_payment(db: AsyncDatabase, req: PaymentCreateRequest, actor: st
         allocation_mode = (settings_doc or {}).get("allocation_mode", "MANUAL")
         policy_version = int((settings_doc or {}).get("policy_version", 1))
 
-        bill = await db.bills.find_one({"_id": bill_oid, "flat_id": flat_oid}, session=session)
+        bill = await db.bills.find_one(
+            tenant_query(society_id, {"_id": bill_oid, "flat_id": flat_oid}),
+            session=session,
+        )
         if not bill:
             raise ValueError("Bill not found for the specified flat.")
         if bill.get("balance_reconciled") is False or bill.get("status") == "unreconciled_historical":
@@ -167,7 +183,10 @@ async def record_payment(db: AsyncDatabase, req: PaymentCreateRequest, actor: st
         )
 
         # Step 3: Insert immutable payment
-        receipt_number = await _next_receipt_number(db, req.effective_payment_date.year, session)
+        eff_society_id = society_id if society_id is not None else bill.get("society_id")
+        receipt_number = await _next_receipt_number(
+            db, req.effective_payment_date.year, session, society_id=eff_society_id
+        )
         payment_doc = {
             "idempotency_key": req.idempotency_key,
             "request_hash": req_hash,
@@ -185,6 +204,8 @@ async def record_payment(db: AsyncDatabase, req: PaymentCreateRequest, actor: st
             "policy_version": policy_version,
             "receipt_number": receipt_number,
         }
+        if eff_society_id is not None:
+            payment_doc["society_id"] = eff_society_id
         pay_res = await db.payments.insert_one(payment_doc, session=session)
         payment_oid = pay_res.inserted_id
 
@@ -340,6 +361,7 @@ async def record_payment(db: AsyncDatabase, req: PaymentCreateRequest, actor: st
             metadata=audit_meta,
             actor=actor,
             session=session,
+            society_id=eff_society_id,
         )
 
         payment_doc["id"] = str(payment_oid)
@@ -354,13 +376,14 @@ async def reverse_payment(
     req: PaymentReversalRequest,
     actor: str = "admin",
     as_of_date: date | None = None,
+    society_id: ObjectId | None = None,
 ) -> dict:
     """
     Create an immutable offsetting reversal entry for an existing payment.
     Never modifies or deletes original payment, allocation, or interest ledger records.
     """
     req_hash = _hash_reversal_request(payment_id, req)
-    existing_rev = await db.payments.find_one({"idempotency_key": req.idempotency_key})
+    existing_rev = await db.payments.find_one(tenant_query(society_id, {"idempotency_key": req.idempotency_key}))
     if existing_rev is not None:
         if existing_rev.get("request_hash") == req_hash:
             existing_rev["id"] = str(existing_rev["_id"])
@@ -371,7 +394,9 @@ async def reverse_payment(
     orig_oid = ObjectId(payment_id)
 
     async def _tx(session: AsyncClientSession) -> dict:
-        dup = await db.payments.find_one({"idempotency_key": req.idempotency_key}, session=session)
+        dup = await db.payments.find_one(
+            tenant_query(society_id, {"idempotency_key": req.idempotency_key}), session=session
+        )
         if dup is not None:
             if dup.get("request_hash") == req_hash:
                 dup["id"] = str(dup["_id"])
@@ -379,7 +404,7 @@ async def reverse_payment(
             raise IdempotencyConflictError("Idempotency key reused with a different payload.")
 
         now_utc = datetime.now(timezone.utc)
-        orig = await db.payments.find_one({"_id": orig_oid}, session=session)
+        orig = await db.payments.find_one(tenant_query(society_id, {"_id": orig_oid}), session=session)
         if not orig or (
             orig.get("entry_type") != "payment"
             and not (
@@ -551,6 +576,7 @@ async def reverse_payment(
             },
             actor=actor,
             session=session,
+            society_id=society_id if society_id is not None else orig.get("society_id"),
         )
 
         reversal_doc["id"] = str(rev_oid)
@@ -563,14 +589,16 @@ async def render_and_store_receipt_document(
     db: AsyncDatabase,
     payment_id: str,
     fmt: str = "docx",
+    society_id: ObjectId | None = None,
 ) -> tuple[bytes, str]:
     """Generate standalone receipt DOCX or PDF from immutable payment & allocation records."""
     if not ObjectId.is_valid(payment_id):
         raise ValueError("Invalid payment ID.")
     payment_oid = ObjectId(payment_id)
-    payment = await db.payments.find_one({"_id": payment_oid})
+    payment = await db.payments.find_one(tenant_query(society_id, {"_id": payment_oid}))
     if not payment or payment.get("entry_type") != "payment":
         raise ValueError("Payment not found.")
+    eff_society_id = society_id if society_id is not None else payment.get("society_id")
 
     receipt = await db.receipts.find_one({"payment_id": payment_oid})
     if not receipt:
@@ -595,7 +623,7 @@ async def render_and_store_receipt_document(
     )
 
     storage = StorageService()
-    docx_key = f"receipts/{receipt['receipt_number']}_{payment_id}.docx"
+    docx_key = tenant_storage_key(eff_society_id, f"receipts/{receipt['receipt_number']}_{payment_id}.docx")
     await asyncio.to_thread(
         storage.put_bytes,
         docx_key,
@@ -616,6 +644,7 @@ async def render_and_store_receipt_document(
             entity_type="receipt",
             entity_id=receipt["_id"],
             metadata={"flat_id": flat["_id"], "payment_id": payment_oid, "receipt_number": receipt["receipt_number"]},
+            society_id=eff_society_id,
         )
         return pdf_bytes, f"Receipt_{receipt['receipt_number']}.pdf"
 
@@ -626,5 +655,6 @@ async def render_and_store_receipt_document(
         entity_type="receipt",
         entity_id=receipt["_id"],
         metadata={"flat_id": flat["_id"], "payment_id": payment_oid, "receipt_number": receipt["receipt_number"]},
+        society_id=eff_society_id,
     )
     return docx_bytes, f"Receipt_{receipt['receipt_number']}.docx"

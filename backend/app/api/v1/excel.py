@@ -1,7 +1,8 @@
 from typing import Literal
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
 
-from app.core.security import get_current_admin
+from app.core.rbac import AuthContext
+from app.core.security import require_permission
 from app.db.client import get_db
 from app.schemas.excel import (
     ExcelImportCommitRequest,
@@ -17,7 +18,7 @@ from app.services.excel_service import (
 MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 64 * 1024
 
-router = APIRouter(prefix="/excel", tags=["excel"], dependencies=[Depends(get_current_admin)])
+router = APIRouter(prefix="/excel", tags=["excel"])
 
 
 async def _read_upload_bounded(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
@@ -35,11 +36,16 @@ async def _read_upload_bounded(file: UploadFile, max_bytes: int = MAX_UPLOAD_BYT
 
 
 @router.post("/inspect", response_model=ExcelInspectResponse)
-async def inspect_upload(file: UploadFile = File(...)):
+async def inspect_upload(
+    file: UploadFile = File(...),
+    auth: AuthContext = Depends(require_permission("excel:import")),
+):
     db = get_db()
     data = await _read_upload_bounded(file)
     try:
-        return await inspect_and_stage_excel(db, file.filename or "upload.xlsx", data)
+        return await inspect_and_stage_excel(
+            db, file.filename or "upload.xlsx", data, society_id=auth.society_id
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
@@ -48,7 +54,7 @@ async def inspect_upload(file: UploadFile = File(...)):
 async def import_staged_batch(
     batch_id: str,
     payload: ExcelImportCommitRequest = ExcelImportCommitRequest(),
-    admin_user: str = Depends(get_current_admin),
+    auth: AuthContext = Depends(require_permission("excel:import")),
 ):
     db = get_db()
     try:
@@ -56,7 +62,8 @@ async def import_staged_batch(
             db,
             batch_id=batch_id,
             on_duplicate=payload.on_duplicate,
-            actor=admin_user,
+            actor=auth.username,
+            society_id=auth.society_id,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -65,10 +72,13 @@ async def import_staged_batch(
 @router.get("/export")
 async def export_bills_excel(
     format: Literal["xlsm", "xlsx", "csv"] = Query(default="xlsm"),
+    auth: AuthContext = Depends(require_permission("excel:export")),
 ):
     db = get_db()
     try:
-        content, filename, export_warnings = await export_workbook(db, fmt=format)
+        content, filename, export_warnings = await export_workbook(
+            db, fmt=format, society_id=auth.society_id
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 

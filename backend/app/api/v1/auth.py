@@ -1,14 +1,16 @@
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from typing import Optional
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.security import OAuth2PasswordRequestForm
 from jose import jwt
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.core.config import get_settings
+from app.core.rbac import ROLE_PLATFORM_ADMIN, ROLE_SOCIETY_ADMIN, AuthContext
 from app.core.security import (
     create_access_token,
     generate_csrf_token,
-    get_current_admin,
+    get_current_auth_context,
     verify_password,
 )
 from app.db.client import get_db
@@ -26,6 +28,7 @@ async def login(
     request: Request,
     response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
+    society_code: Optional[str] = Query(default=None),
 ):
     db = get_db()
     settings = get_settings()
@@ -45,19 +48,51 @@ async def login(
             headers={"Retry-After": str(retry_after)},
         )
 
-    admin = await db.admin_users.find_one({"username": form_data.username, "is_active": True})
-    if not admin or not verify_password(form_data.password, admin["password_hash"]):
+    user_doc = None
+    user_col = None
+    if hasattr(db, "users"):
+        user_query: dict = {"username": form_data.username, "is_active": True}
+        if society_code and hasattr(db, "societies"):
+            soc = await db.societies.find_one({"code": society_code})
+            if soc:
+                user_query["society_id"] = soc["_id"]
+        user_doc = await db.users.find_one(user_query)
+        if user_doc:
+            user_col = db.users
+
+    if user_doc is None and hasattr(db, "admin_users"):
+        user_doc = await db.admin_users.find_one({"username": form_data.username, "is_active": True})
+        if user_doc:
+            user_col = db.admin_users
+
+    if not user_doc or not verify_password(form_data.password, user_doc["password_hash"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Incorrect username or password",
         )
 
     await reset_login_rate_limit(db, rate_key)
-    await db.admin_users.update_one(
-        {"_id": admin["_id"]},
-        {"$set": {"last_login_at": datetime.now(timezone.utc)}},
+    if user_col is not None:
+        await user_col.update_one(
+            {"_id": user_doc["_id"]},
+            {"$set": {"last_login_at": datetime.now(timezone.utc)}},
+        )
+
+    role = user_doc.get("role") or ROLE_SOCIETY_ADMIN
+    society_id = str(user_doc["society_id"]) if user_doc.get("society_id") else None
+    if society_id is None and role != ROLE_PLATFORM_ADMIN and hasattr(db, "societies"):
+        default_soc = await db.societies.find_one({"code": "default"})
+        if default_soc:
+            society_id = str(default_soc["_id"])
+    flat_ids = [str(fid) for fid in (user_doc.get("flat_ids") or [])]
+
+    token = create_access_token(
+        subject=user_doc["username"],
+        user_id=str(user_doc["_id"]),
+        society_id=society_id,
+        role=role,
+        flat_ids=flat_ids,
     )
-    token = create_access_token(subject=admin["username"])
     claims = jwt.get_unverified_claims(token)
     jti = claims["jti"]
     csrf_token = generate_csrf_token(jti)
@@ -71,21 +106,34 @@ async def login(
         path="/",
         max_age=settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
     )
-    return {"access_token": token, "token_type": "bearer", "csrf_token": csrf_token}
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "csrf_token": csrf_token,
+        "role": role,
+        "society_id": society_id,
+    }
 
 
 @router.get("/me")
-async def me(request: Request, username: str = Depends(get_current_admin)):
+async def me(request: Request, auth: AuthContext = Depends(get_current_auth_context)):
     jti = getattr(request.state, "auth_jti", "")
     csrf_token = generate_csrf_token(jti) if jti else ""
-    return {"username": username, "role": "single_admin", "csrf_token": csrf_token}
+    return {
+        "username": auth.username,
+        "role": auth.role,
+        "permissions": sorted(auth.permissions),
+        "society_id": str(auth.society_id) if auth.society_id else None,
+        "flat_ids": [str(f) for f in auth.flat_ids],
+        "csrf_token": csrf_token,
+    }
 
 
 @router.post("/logout")
 async def logout(
     request: Request,
     response: Response,
-    _username: str = Depends(get_current_admin),
+    _auth: AuthContext = Depends(get_current_auth_context),
 ):
     db = get_db()
     settings = get_settings()
